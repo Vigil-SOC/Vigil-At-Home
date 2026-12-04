@@ -127,7 +127,7 @@ function AskDrawer({
         autoFocus
         openSettings={() => {
           leadChat.close();
-          go('settings');
+          go('settings/ai');
         }}
       />
     </section>

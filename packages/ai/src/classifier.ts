@@ -4,13 +4,13 @@ import { z } from 'zod';
 import type { JevAnswer, JevClient } from './providers/jev.js';
 import { redactField } from './redact.js';
 import { LOCAL_PROVIDERS, MONTHLY_CAP_HELD } from './types.js';
+import type { AiRunner } from './runner.js';
 
-/** A busy Mac still gets one labelling batch this often. */
+/** A busy Mac still gets one local labelling batch this often. */
 export const DEFAULT_MAX_BUSY_WAIT_MS = 30 * 60_000;
 
 /** A runner's reasons for a run that reached no AI. */
 const NOT_RUN = new Set(['no_provider', 'quota']);
-import type { AiRunner } from './runner.js';
 
 /**
  * Small local models known to run on a CPU, most preferred first. Vigil tries
@@ -121,6 +121,7 @@ export function classifierRuntime(cores: number = cpus().length) {
 }
 
 export type EventLabel = 'benign' | 'unusual' | 'suspicious';
+export type LabelTier = 'jev' | 'cloud' | 'local';
 
 export interface LabelledEvent {
   readonly eventId: string;
@@ -128,8 +129,20 @@ export interface LabelledEvent {
   /** 0 to 1: how much a person should look at it. Orders the review list, nothing else. */
   readonly score: number;
   readonly reason: string;
-  /** Which model labelled it: the local model or Jev. */
+  /** Which model labelled it: the local/cloud LLM or Jev. */
   readonly by: 'model' | 'jev';
+  /** Calibrated tier: Jev (System One), cloud LLM (e.g. Haiku), or local Ollama hint. */
+  readonly tier?: LabelTier;
+  /** Calibrated class probabilities when Jev answered. */
+  readonly probabilities?: Readonly<Record<EventLabel, number>>;
+  /** Calibrated confidence (0-1) when Jev answered. */
+  readonly confidence?: number;
+  /** Model id that answered, when reported. */
+  readonly model?: string;
+  /** Provider call latency in milliseconds, when measured. */
+  readonly durationMs?: number;
+  /** True when Jev was uncertain or skipped this event and a cloud LLM escalated it. */
+  readonly escalated?: boolean;
 }
 
 export type ClassifyResult =
@@ -137,6 +150,12 @@ export type ClassifyResult =
       readonly ok: true;
       readonly labels: readonly LabelledEvent[];
       readonly deferred: readonly string[];
+      /** Provider call latency in milliseconds for the batch, when measured. */
+      readonly durationMs?: number;
+      /** Model id that labelled the primary batch, when known. */
+      readonly model?: string;
+      /** Prompt log id of the primary call, when available (for notebooks/usage). */
+      readonly logId?: string;
     }
   | {
       readonly ok: false;
@@ -167,6 +186,18 @@ export const LABEL_INSTRUCTIONS = [
 ].join(' ');
 
 const SCORE = { benign: 0, unusual: 0.5, suspicious: 0.9 } as const;
+
+/**
+ * Whether a Jev answer is uncertain enough to merit escalating just that event
+ * to a slower cloud LLM (Claude Haiku) when one is configured. High-confidence
+ * benign or high-confidence suspicious answers stay with Jev.
+ */
+export function isJevUncertain(a: JevAnswer): boolean {
+  return (
+    a.confidence < 0.55 ||
+    (a.probabilities.suspicious >= 0.25 && a.probabilities.suspicious <= 0.65)
+  );
+}
 
 function proc(p: ProcessRef | undefined): string {
   if (!p) return '';
@@ -212,17 +243,30 @@ export function eventLine(e: SensorEvent): string {
 
 export interface EventClassifierOptions {
   /**
-   * Tried before Jev and `runner`: Claude Haiku when Claude is signed in (see
-   * `createVigilAi`). When it can't answer, labelling carries on as without it.
+   * Optional runner tried before Jev (explicit override). Normally unset:
+   * `createVigilAi` runs Jev first as System One and passes Claude Haiku as
+   * `escalate` so Haiku only handles uncertain/missed events or Jev outages.
    */
   readonly first?: AiRunner;
+  /**
+   * Secondary cloud LLM (Claude Haiku on an API key). When Jev answers, only
+   * events Jev was uncertain about or skipped are escalated here; when Jev
+   * can't run (no key, over cap, error), it takes the whole batch before
+   * falling back to `runner`.
+   */
+  readonly escalate?: AiRunner;
   /** A runner limited to where labelling may run (see `createVigilAi`). */
   readonly runner?: AiRunner;
   /**
-   * TypeSafe's Jev, tried first when set. If it can't answer (no key, refused,
-   * over the monthly cap, down), the batch goes to `runner` instead.
+   * Whether `runner` runs locally on this computer (Ollama). Local CPU and load
+   * limits only gate local runs, never cloud Jev or cloud escalation.
    */
-  readonly jev?: JevClient;
+  readonly runnerIsLocal?: boolean;
+  /**
+   * TypeSafe's Jev, tried first as System One when set. If it can't answer (no
+   * key, refused, over the monthly cap, down), `escalate` then `runner` take over.
+   */
+  readonly jev?: Pick<JevClient, 'label'>;
   /** False once spending on the user's keys this month reached the cap. */
   readonly jevAllowed?: () => Promise<boolean>;
   readonly maxEventsPerBatch: number;
@@ -231,6 +275,7 @@ export interface EventClassifierOptions {
   /**
    * CPU time the local model may use per hour, in seconds. Each local batch is
    * charged its wall time x `cpuThreads`, so a slow Mac does fewer batches.
+   * Applies only to local runs, never cloud Jev or cloud escalation.
    */
   readonly maxCpuSecondsPerHour?: number;
   /** Threads the local model runs with (see `classifierRuntime`). */
@@ -238,15 +283,13 @@ export interface EventClassifierOptions {
   /** The app says when the Mac is busy or on low battery; labelling then waits. */
   readonly isBusy?: () => boolean;
   /**
-   * Longest labelling waits on a busy Mac: after this, one batch goes anyway
-   * (still inside the hourly budgets), so a Mac that is always busy, say one
-   * running coding agents all day, is labelled slowly rather than never.
+   * Longest local labelling waits on a busy Mac: after this, one batch goes
+   * anyway (still inside the hourly budgets).
    */
   readonly maxBusyWaitMs?: number;
   /**
-   * Why the Mac is busy, when it is. Only 'load' (the Mac is merely busy)
-   * gives way after `maxBusyWaitMs`; 'power' (battery, heat, sleep) always
-   * holds labelling. Without it, `isBusy` holds labelling with no limit.
+   * Why the Mac is busy, when it is. 'power' (battery, heat, sleep) holds all
+   * labelling; 'load' (CPU busy) only holds local Ollama runs, never cloud Jev.
    */
   readonly busyReason?: () => 'power' | 'load' | undefined;
   /**
@@ -270,9 +313,10 @@ export function createEventClassifier(options: EventClassifierOptions) {
   const sent: number[] = [];
   const cpu: Array<{ at: number; seconds: number }> = [];
   const maxBusyWaitMs = options.maxBusyWaitMs ?? DEFAULT_MAX_BUSY_WAIT_MS;
-  /** When a batch last went out, or when labelling started. */
+  /** When a local batch last went out, or when labelling started. */
   const clock = options.clock ?? {};
   clock.lastSentAt ??= now();
+  const runnerIsLocal = options.runnerIsLocal ?? true;
 
   return {
     async classify(events: readonly SensorEvent[]): Promise<ClassifyResult> {
@@ -285,22 +329,42 @@ export function createEventClassifier(options: EventClassifierOptions) {
         : options.isBusy?.()
           ? 'power'
           : undefined;
-      if (busy === 'power' || (busy === 'load' && now() - clock.lastSentAt! < maxBusyWaitMs))
-        return { ok: false, reason: 'busy', deferred: all };
+      // Power/thermal saving holds every background batch. Mere CPU load only
+      // holds local Ollama runs (checked right before `runner` below), so cloud
+      // Jev (0% local CPU) keeps working even during heavy local builds.
+      if (busy === 'power') return { ok: false, reason: 'busy', deferred: all };
       const hourAgo = now() - 3_600_000;
       while (sent.length > 0 && sent[0]! < hourAgo) sent.shift();
       while (cpu.length > 0 && cpu[0]!.at < hourAgo) cpu.shift();
-      const cpuUsed = cpu.reduce((sum, c) => sum + c.seconds, 0);
-      if (
-        sent.length >= options.maxBatchesPerHour ||
-        (options.maxCpuSecondsPerHour !== undefined && cpuUsed >= options.maxCpuSecondsPerHour)
-      )
+      if (sent.length >= options.maxBatchesPerHour)
         return { ok: false, reason: 'budget', deferred: all };
-      sent.push(now());
-      clock.lastSentAt = now();
+
+      const hasCloudPath = !!(options.first || options.jev || options.escalate || !runnerIsLocal);
+      const localCpuSpent =
+        options.maxCpuSecondsPerHour !== undefined &&
+        cpu.reduce((sum, c) => sum + c.seconds, 0) >= options.maxCpuSecondsPerHour;
+      const localLoadHeld = busy === 'load' && now() - clock.lastSentAt! < maxBusyWaitMs;
+      // If there is no cloud path at all, apply local load/CPU gates right away.
+      if (!hasCloudPath) {
+        if (localLoadHeld) return { ok: false, reason: 'busy', deferred: all };
+        if (localCpuSpent) return { ok: false, reason: 'budget', deferred: all };
+      }
+
+      // Count this batch against maxBatchesPerHour only once a provider call is
+      // actually attempted, so early local-load/CPU holds never burn hourly slots.
+      let batchCounted = false;
+      const markSent = () => {
+        if (!batchCounted) {
+          batchCounted = true;
+          sent.push(now());
+        }
+      };
 
       const ids = new Set(batch.map((e) => e.id));
       const labels = new Map<string, LabelledEvent>();
+      let primaryDurationMs: number | undefined;
+      let primaryModel: string | undefined;
+      let primaryLogId: string | undefined;
       const done = () => {
         // Events a model skipped go back in the queue rather than counting as benign.
         const missed = batch.filter((e) => !labels.has(e.id)).map((e) => e.id);
@@ -308,51 +372,100 @@ export function createEventClassifier(options: EventClassifierOptions) {
           ok: true as const,
           labels: [...labels.values()],
           deferred: [...missed, ...deferred],
+          ...(primaryDurationMs !== undefined ? { durationMs: primaryDurationMs } : {}),
+          ...(primaryModel ? { model: primaryModel } : {}),
+          ...(primaryLogId ? { logId: primaryLogId } : {}),
         };
       };
 
-      const keyOf = new Map(batch.map((e, i) => [`e${i + 1}`, e.id]));
-      /** One run on a runner; the labels land in `labels`, or the reason it failed comes back. */
-      const labelWith = async (runner: AiRunner): Promise<string | undefined> => {
+      /** One run on a runner over `subset`; labels land in `labels`, or failure detail returns. */
+      const labelWith = async (
+        runner: AiRunner,
+        subset: readonly SensorEvent[],
+        opts: { escalated?: boolean; preserveExisting?: boolean } = {},
+      ): Promise<string | undefined> => {
+        const subsetKeyOf = new Map(subset.map((e, i) => [`e${i + 1}`, e.id]));
+        const subsetIds = new Set(subset.map((e) => e.id));
         const started = now();
         const result = await runner.run({
           purpose: 'classify',
           urgency: 'background',
           instructions: options.instructions ?? LABEL_INSTRUCTIONS,
-          data: batch.map((e, i) => `e${i + 1} ${eventLine(e)}`),
+          data: subset.map((e, i) => `e${i + 1} ${eventLine(e)}`),
           output: Output,
           deadlineMs: options.deadlineMs ?? 60_000,
         });
+        const durationMs = Math.max(0, now() - started);
+        if (result.ok || !NOT_RUN.has(result.reason)) markSent();
         // A cloud provider costs this Mac nothing; failed local runs used the CPU too.
-        if (!result.ok ? runner === options.runner : LOCAL_PROVIDERS.includes(result.provider))
-          cpu.push({ at: now(), seconds: ((now() - started) / 1000) * (options.cpuThreads ?? 1) });
+        const wasLocal = !result.ok
+          ? runner === options.runner && runnerIsLocal && !NOT_RUN.has(result.reason)
+          : LOCAL_PROVIDERS.includes(result.provider);
+        if (wasLocal) {
+          cpu.push({ at: now(), seconds: (durationMs / 1000) * (options.cpuThreads ?? 1) });
+          clock.lastSentAt = now();
+        }
         if (!result.ok) return result.detail ?? result.reason;
+        if (!opts.escalated) {
+          primaryDurationMs = durationMs;
+          primaryLogId = result.logId;
+        }
 
         // A small local model flagged half the Apple binaries in a 20-event test,
         // so its labels are shown as hints and don't reorder the feed (score 0).
         const hintOnly = LOCAL_PROVIDERS.includes(result.provider);
+        const tier: LabelTier = hintOnly ? 'local' : 'cloud';
+        const seenInRun = new Set<string>();
         // Suspicious first, so a key in both lists keeps the stronger label.
         for (const label of ['suspicious', 'unusual'] as const)
           for (const key of result.value[label]) {
-            const id = keyOf.get(key.trim());
-            if (!id || labels.has(id)) continue;
+            const id = subsetKeyOf.get(key.trim());
+            if (!id || seenInRun.has(id)) continue;
+            seenInRun.add(id);
+            const prev = labels.get(id);
             labels.set(id, {
               eventId: id,
               label,
               score: hintOnly ? 0 : SCORE[label],
-              reason: hintOnly ? `Local model hint: ${label}` : `Cloud model: ${label}`,
+              reason: hintOnly
+                ? `Local model hint: ${label}`
+                : opts.escalated
+                  ? prev
+                    ? `Cloud model confirmed ${label} after uncertain Jev read`
+                    : `Cloud model rated ${label} after Jev skipped event`
+                  : `Cloud model: ${label}`,
               by: 'model',
+              tier,
+              durationMs,
+              ...(prev?.probabilities ? { probabilities: prev.probabilities } : {}),
+              ...(prev?.confidence !== undefined ? { confidence: prev.confidence } : {}),
+              ...(opts.escalated ? { escalated: true } : {}),
             });
           }
-        for (const id of ids)
-          if (!labels.has(id))
-            labels.set(id, { eventId: id, label: 'benign', score: 0, reason: '', by: 'model' });
+        for (const id of subsetIds) {
+          if (seenInRun.has(id)) continue;
+          const prev = labels.get(id);
+          if (opts.preserveExisting && prev && prev.label === 'benign') continue;
+          labels.set(id, {
+            eventId: id,
+            label: 'benign',
+            score: 0,
+            reason:
+              opts.escalated && prev ? 'Cloud model confirmed benign after uncertain Jev read' : '',
+            by: 'model',
+            tier,
+            durationMs,
+            ...(prev?.probabilities ? { probabilities: prev.probabilities } : {}),
+            ...(prev?.confidence !== undefined ? { confidence: prev.confidence } : {}),
+            ...(opts.escalated ? { escalated: true } : {}),
+          });
+        }
         return undefined;
       };
 
       let detail: string | undefined;
       if (options.first) {
-        detail = await labelWith(options.first);
+        detail = await labelWith(options.first, batch);
         if (detail === undefined) return done();
       }
       const jevAllowed = options.jev
@@ -360,16 +473,50 @@ export function createEventClassifier(options: EventClassifierOptions) {
         : false;
       if (options.jev && !jevAllowed) detail = MONTHLY_CAP_HELD;
       if (options.jev && jevAllowed) {
+        markSent();
         const jev = await options.jev.label(batch.map((e) => ({ id: e.id, line: eventLine(e) })));
         if (jev.ok) {
-          for (const a of jev.answers) if (ids.has(a.id)) labels.set(a.id, fromJev(a));
+          primaryDurationMs = jev.durationMs;
+          primaryModel = jev.model;
+          primaryLogId = jev.logId;
+          const answered = new Map<string, JevAnswer>();
+          for (const a of jev.answers) {
+            if (!ids.has(a.id)) continue;
+            answered.set(a.id, a);
+            labels.set(a.id, fromJev(a, jev.model, jev.durationMs));
+          }
+          // Selective escalation: only events Jev skipped or was uncertain about go to Haiku.
+          if (options.escalate) {
+            const uncertain = batch.filter((e) => {
+              const a = answered.get(e.id);
+              return !a || isJevUncertain(a);
+            });
+            if (uncertain.length > 0) {
+              await labelWith(options.escalate, uncertain, {
+                escalated: true,
+                preserveExisting: true,
+              });
+            }
+          }
           return done();
         }
         detail = jev.detail;
       }
+      // Jev couldn't run (or isn't configured): let the cloud escalation model take the full batch,
+      // unless the shared API-key monthly cap already held Jev back.
+      if (options.escalate && (!options.jev || jevAllowed)) {
+        const escFailed = await labelWith(options.escalate, batch);
+        if (escFailed === undefined) return done();
+        detail ??= escFailed;
+      }
       if (!options.runner)
         return { ok: false, reason: 'failed', deferred: all, detail: detail ?? 'No model set up.' };
-      const failed = await labelWith(options.runner);
+      // Before falling back to a local Ollama model, enforce local load and CPU-time gates.
+      if (runnerIsLocal) {
+        if (localLoadHeld) return { ok: false, reason: 'busy', deferred: all };
+        if (localCpuSpent) return { ok: false, reason: 'budget', deferred: all };
+      }
+      const failed = await labelWith(options.runner, batch);
       if (failed !== undefined)
         return {
           ok: false,
@@ -389,7 +536,7 @@ export type EventClassifier = ReturnType<typeof createEventClassifier>;
  * Jev returns calibrated probabilities, not prose. The score weights unusual at
  * half of suspicious; the reason says how sure it was.
  */
-function fromJev(a: JevAnswer): LabelledEvent {
+function fromJev(a: JevAnswer, model?: string, durationMs?: number): LabelledEvent {
   const p = a.probabilities;
   const pct = Math.round(p[a.label] * 100);
   return {
@@ -398,5 +545,10 @@ function fromJev(a: JevAnswer): LabelledEvent {
     score: Math.min(1, p.suspicious + p.unusual / 2),
     reason: `Jev: ${pct}% ${a.label}, confidence ${a.confidence.toFixed(2)}`,
     by: 'jev',
+    tier: 'jev',
+    probabilities: p,
+    confidence: a.confidence,
+    ...(model ? { model } : {}),
+    ...(durationMs !== undefined ? { durationMs } : {}),
   };
 }

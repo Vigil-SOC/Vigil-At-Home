@@ -130,4 +130,8 @@ export const migrations: string[] = [
   CREATE INDEX arg_strings_last_ts ON arg_strings (last_ts);
   ALTER TABLE events ADD COLUMN args BLOB;
   `,
+  // Partial index on labelled events for the Activity "Flagged by AI" / Jev filter and today stats.
+  `
+  CREATE INDEX events_labelled_ts ON events (ts) WHERE label IS NOT NULL;
+  `,
 ];

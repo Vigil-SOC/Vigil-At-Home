@@ -11,14 +11,21 @@ export function tabFor(
 }
 
 /**
- * The alert the detail pane shows: the selected one while it is in the list
- * on screen, otherwise the first in that list. So the details always match the
- * chosen tab, and after a decision moves an alert out of Open the next one
- * shows.
+ * The alert the detail pane shows:
+ * - If `selected` is in the active `list`, show it.
+ * - If `selected` is in `other` (e.g. an open alert just resolved, or user switched tabs),
+ *   advance to the first alert in the active `list`.
+ * - If `selected` was explicitly linked and isn't in either top-200 list (an older alert),
+ *   keep `selected` so the detail pane fetches it directly instead of substituting an unrelated alert.
+ * - With no `selected`, show the first alert in the active `list`.
  */
 export function shownAlert(
   selected: string | undefined,
   list: readonly { id: string }[],
+  other: readonly { id: string }[] = [],
 ): string | undefined {
-  return list.some((a) => a.id === selected) ? selected : list[0]?.id;
+  if (!selected) return list[0]?.id;
+  if (list.some((a) => a.id === selected)) return selected;
+  if (other.some((a) => a.id === selected)) return list[0]?.id;
+  return selected;
 }

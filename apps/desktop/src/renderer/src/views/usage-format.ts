@@ -48,6 +48,13 @@ export function formatDuration(ms: number): string {
   return `${minutes}m`;
 }
 
+/** Provider call latency in ms or seconds ("180 ms", "2.4 s"). */
+export function formatLatency(ms: number): string {
+  const n = Math.max(0, ms);
+  if (n < 1000) return `${Math.round(n)} ms`;
+  return `${(n / 1000).toFixed(1)} s`;
+}
+
 export function formatDay(start: number): string {
   return new Date(start).toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
 }

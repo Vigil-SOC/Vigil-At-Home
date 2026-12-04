@@ -49,7 +49,7 @@ export function RulesView({
     <div className="page">
       <PageHead
         title="Rules"
-        purpose="Rules decide instantly and offline; the AI never blocks on its own. Rules you write start in Shadow, where they only log matches. Suggested changes, from the AI or from your answers, wait until you accept them. Only you move a rule up or down."
+        purpose="Rules decide instantly and offline; the AI never blocks on its own. Rules you write start in Shadow, where they only log matches. Suggested changes wait until you accept them (in Alert or Shadow). Only you move a rule up or down."
         right={
           <>
             <Segmented
@@ -67,7 +67,7 @@ export function RulesView({
           </>
         }
       />
-      <RuleSuggestions />
+      <RuleSuggestions go={go} />
       {all.length > 0 && (
         <div className="row feed-controls">
           <label className="search grow">
@@ -112,7 +112,7 @@ export function RulesView({
             <span className="t-h3">No rules match</span>
             <span className="t-small">
               {filter === 'review' && !text.trim()
-                ? 'No rule is in Shadow right now. Rules you write or accept start there.'
+                ? 'No rule is in Shadow right now. Rules you write — or suggestions you accept with “Try in Shadow” — start there.'
                 : 'Try other words, or show all rules.'}
             </span>
             <Button
@@ -303,9 +303,9 @@ function RuleRow({
             </span>
           ) : (
             <span className="grow">
-              In Block mode this rule acts on its own: {rule.response.length || 'no'} response
-              action
-              {rule.response.length === 1 ? '' : 's'} run the moment it matches.
+              {rule.response.length === 0
+                ? 'In Block mode this rule acts on its own whenever it matches.'
+                : `In Block mode this rule acts on its own: ${rule.response.length} response action${rule.response.length === 1 ? '' : 's'} run the moment it matches.`}
             </span>
           )}
           <button type="button" className="btn sm ghost" onClick={() => setConfirmBlock(false)}>

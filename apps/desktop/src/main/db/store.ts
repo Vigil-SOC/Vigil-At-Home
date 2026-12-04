@@ -101,6 +101,14 @@ export function eventViewsQuery(
     args.push(...kinds);
   }
   if (q.matchedOnly || q.rule) where.push('matched = 1');
+  if (q.flaggedOnly) {
+    where.push(`label IS NOT NULL AND json_extract(label, '$.label') IN ('unusual', 'suspicious')`);
+  }
+  if (q.jevOnly) {
+    where.push(
+      `label IS NOT NULL AND (json_extract(label, '$.by') = 'jev' OR json_extract(label, '$.escalated') = 1)`,
+    );
+  }
   if (q.rule) {
     // Walks the partial index on matched events, so only events some rule matched are read.
     where.push(
@@ -152,6 +160,8 @@ const UsageRunRow = z.object({
   outputTokens: Tokens,
   costUsd: z.number().nonnegative().nullable(),
   billed: z.boolean().optional(),
+  durationMs: z.number().int().nonnegative().optional(),
+  itemCount: z.number().int().positive().optional(),
 }) satisfies z.ZodType<UsageRun>;
 
 /** A LIKE pattern for `text` anywhere, with LIKE's own characters escaped by backslash. */
@@ -514,6 +524,33 @@ export class Store {
           l.eventId,
         );
     });
+  }
+
+  /** One stored event's parsed label, or undefined when unlabelled or missing. */
+  getEventLabel(eventId: string): EventLabel | undefined {
+    const row = this.stmt('SELECT label FROM events WHERE id = ?').get(eventId) as
+      { label: string | null } | undefined;
+    if (!row?.label) return undefined;
+    const parsed = EventLabel.safeParse(JSON.parse(row.label));
+    return parsed.success ? parsed.data : undefined;
+  }
+
+  /** Counts of events labelled by Jev since `since`, walking the partial labelled index. */
+  jevLabelCounts(since: number): { total: number; flagged: number; suspicious: number } {
+    const row = this.stmt(
+      `SELECT
+         COUNT(*) AS total,
+         COALESCE(SUM(CASE WHEN json_extract(label, '$.label') IN ('unusual', 'suspicious') THEN 1 ELSE 0 END), 0) AS flagged,
+         COALESCE(SUM(CASE WHEN json_extract(label, '$.label') = 'suspicious' THEN 1 ELSE 0 END), 0) AS suspicious
+       FROM events
+       WHERE label IS NOT NULL AND ts >= ?
+         AND (json_extract(label, '$.by') = 'jev' OR json_extract(label, '$.escalated') = 1)`,
+    ).get(since) as { total: number; flagged: number; suspicious: number };
+    return {
+      total: Number(row.total),
+      flagged: Number(row.flagged),
+      suspicious: Number(row.suspicious),
+    };
   }
 
   /**

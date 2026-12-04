@@ -466,8 +466,8 @@ describe('Store: agents', () => {
 
     const db = new DatabaseSync(join(dir, 'copy.db'));
     const s = new Store(db);
-    expect(migrations).toHaveLength(8);
-    expect(db.prepare('PRAGMA user_version').get()).toEqual({ user_version: 8 });
+    expect(migrations).toHaveLength(9);
+    expect(db.prepare('PRAGMA user_version').get()).toEqual({ user_version: 9 });
     const columns = (db.prepare('PRAGMA table_info(events)').all() as { name: string }[]).map(
       (c) => c.name,
     );
@@ -480,6 +480,7 @@ describe('Store: agents', () => {
         'agent_sessions_agent_started',
         'events_agent_session_ts',
         'events_agent_ts',
+        'events_labelled_ts',
       ]),
     );
     expect(s.getEvent(old.id)).toEqual(old);
@@ -720,6 +721,83 @@ describe('Store: agents', () => {
     expect(stats.get('explain')).toEqual({ runs: 1, lastAt: 900 });
     expect(stats.get('classify')).toEqual({ runs: 0, lastAt: 50 });
     expect(stats.has('analyze')).toBe(false);
+  });
+
+  it('round-trips durationMs and itemCount on stored AI runs', () => {
+    const s = memoryStore();
+    s.addAiRun({
+      id: 'jev-1',
+      at: 1000,
+      provider: 'jev',
+      purpose: 'classify',
+      ok: true,
+      model: 'jev-1.13.0',
+      inputTokens: 420,
+      cachedInputTokens: 0,
+      outputTokens: 0,
+      costUsd: 0.000018,
+      billed: true,
+      durationMs: 145,
+      itemCount: 12,
+    });
+    const [row] = s.listAiRuns(0);
+    expect(row).toMatchObject({
+      id: 'jev-1',
+      provider: 'jev',
+      durationMs: 145,
+      itemCount: 12,
+    });
+  });
+
+  it('includes escalated Jev events in jevLabelCounts and jevOnly queries', () => {
+    const s = memoryStore();
+    const e1 = makeExec('/tmp/a');
+    const e2 = makeExec('/tmp/b');
+    const e3 = makeExec('/tmp/c');
+    s.insertEvents([{ event: e1 }, { event: e2 }, { event: e3 }]);
+    s.setEventLabels([
+      {
+        eventId: e1.id,
+        label: {
+          label: 'suspicious',
+          score: 0.85,
+          reason: 'Jev: 85% suspicious',
+          by: 'jev',
+          tier: 'jev',
+          at: 1000,
+        },
+      },
+      {
+        eventId: e2.id,
+        label: {
+          label: 'benign',
+          score: 0,
+          reason: 'Cloud model confirmed benign after uncertain Jev read',
+          by: 'model',
+          tier: 'cloud',
+          escalated: true,
+          at: 1001,
+        },
+      },
+      {
+        eventId: e3.id,
+        label: {
+          label: 'unusual',
+          score: 0,
+          reason: 'Local model hint: unusual',
+          by: 'model',
+          tier: 'local',
+          at: 1002,
+        },
+      },
+    ]);
+    expect(s.jevLabelCounts(0)).toEqual({ total: 2, flagged: 1, suspicious: 1 });
+    expect(
+      s
+        .listEventViews({ jevOnly: true })
+        .map((v) => v.event.id)
+        .sort(),
+    ).toEqual([e1.id, e2.id].sort());
   });
 });
 

@@ -64,7 +64,14 @@ export class WorthALook {
     if (this.lastByKey.size > 1000) this.lastByKey.delete(this.lastByKey.keys().next().value!);
 
     const subject = subjectOf(event);
-    const by = label.by === 'jev' ? 'Jev' : 'an AI model';
+    const by =
+      label.by === 'jev'
+        ? 'Jev'
+        : label.model
+          ? label.model
+          : label.tier === 'cloud'
+            ? 'Claude Haiku'
+            : 'an AI model';
     const reason = label.reason.trim();
     const why = reason && !/[.!?]$/.test(reason) ? `${reason}.` : reason;
     return this.alerts.raise({

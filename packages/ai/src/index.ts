@@ -12,7 +12,7 @@ import {
 import { createJevClient } from './providers/jev.js';
 import { createOllamaAdapter } from './providers/ollama.js';
 import { createApiAdapter, type ApiModel } from './providers/openaiCompatible.js';
-import { canRun, jevRoute, type AiKeysSaved } from './reach.js';
+import { canRun, jevRoute, switchedOn, type AiKeysSaved } from './reach.js';
 import { createAiRunner, type AiRunner } from './runner.js';
 import type { AiSettings } from './settings.js';
 import type { PromptLog, ProviderAdapter } from './types.js';
@@ -32,6 +32,7 @@ export {
   canRun,
   candidatesFor,
   jevRoute,
+  switchedOn,
   whoRuns,
   type AiKeysSaved,
   type AiNotRunning,
@@ -78,9 +79,13 @@ export {
   createJevClient,
   JEV_DEFAULT_BASE_URL,
   JEV_DEFAULT_MODEL,
+  JEV_DEFAULT_TIMEOUT_MS,
   JEV_LABELS,
   type JevAnswer,
+  type JevChoiceQuestion,
   type JevClient,
+  type JevDecideResult,
+  type JevDecision,
   type JevOptions,
   JEV_OPENROUTER_MODEL,
   JEV_OPENROUTER_URL,
@@ -88,6 +93,7 @@ export {
 export {
   CLASSIFIER_MODELS,
   classifierModelChoice,
+  isJevUncertain,
   isLocalWriter,
   type LocalModel,
   classifierRuntime,
@@ -99,6 +105,7 @@ export {
   type ClassifyResult,
   type EventClassifier,
   type EventLabel,
+  type LabelTier,
   type LabelledEvent,
 } from './classifier.js';
 
@@ -139,6 +146,11 @@ export interface VigilAiOptions {
 export interface VigilAi extends AiRunner {
   /** Labels events rules didn't explain. Absent when labelling is off. */
   readonly classifier?: EventClassifier;
+  /** TypeSafe's Jev System One client (for labelling, rule-review triage and proposal checks), when enabled & configured. */
+  readonly jev?: {
+    readonly client: ReturnType<typeof createJevClient>;
+    readonly allowed: () => Promise<boolean>;
+  };
   /** The models the configured API offers, for setup. */
   listApiModels(): Promise<ApiModel[]>;
 }
@@ -181,6 +193,30 @@ export function createVigilAi(options: VigilAiOptions): VigilAi {
     ...(options.spentThisMonthUsd ? { spentThisMonthUsd: options.spentThisMonthUsd } : {}),
   });
 
+  const keys: AiKeysSaved = options.keys ?? {
+    anthropic: options.getAnthropicApiKey !== undefined,
+    openai: options.getOpenAiApiKey !== undefined,
+    api: options.getApiKey !== undefined,
+    typesafe: options.getJevApiKey !== undefined,
+  };
+  // Jev rides on its own TypeSafe key, or an OpenRouter key set up as the API connection.
+  const jevVia = switchedOn(settings, 'jev') === undefined ? jevRoute(settings, keys) : undefined;
+  const openRouterKey = jevVia?.openrouter ? options.getApiKey : undefined;
+  const cap = settings.quota.apiKeyMonthlyCapUsd;
+  const spent = options.spentThisMonthUsd;
+  const jevAllowed =
+    cap !== undefined && spent ? async () => (await spent()) < cap : async () => true;
+  const jevClient = jevVia
+    ? createJevClient({
+        baseUrl: settings.jev.baseUrl,
+        model: settings.jev.model,
+        getApiKey: (jevVia.typesafe && options.getJevApiKey) || (async () => undefined),
+        ...(openRouterKey ? { getOpenRouterApiKey: openRouterKey } : {}),
+        log: options.log,
+        redaction: settings.redaction,
+      })
+    : undefined;
+
   let classifier: EventClassifier | undefined;
   if (settings.classifier.enabled) {
     // Local and both: a small model on this Mac, so high-volume labelling never
@@ -208,24 +244,10 @@ export function createVigilAi(options: VigilAiOptions): VigilAi {
             ],
             log: options.log,
           });
-    const keys: AiKeysSaved = options.keys ?? {
-      anthropic: options.getAnthropicApiKey !== undefined,
-      openai: options.getOpenAiApiKey !== undefined,
-      api: options.getApiKey !== undefined,
-      typesafe: options.getJevApiKey !== undefined,
-    };
-    // Jev rides on its own TypeSafe key, or an OpenRouter key set up as the API connection.
-    const jevVia =
-      canRun(settings, keys, 'jev', 'label') === true ? jevRoute(settings, keys) : undefined;
-    const openRouterKey = jevVia?.openrouter ? options.getApiKey : undefined;
-    const cap = settings.quota.apiKeyMonthlyCapUsd;
-    const spent = options.spentThisMonthUsd;
-    // Claude Haiku labels first when Claude runs on an API key: on a held-out
-    // set it flagged 16 of 16 attacks with 1% of normal events flagged, where
-    // the local models flagged 1 to 5 of 16 (packages/bench, #50). Never on a
-    // Claude plan, which serves only explanations the user asks for (mayUsePlan).
-    // It counts toward the monthly cap, and Jev then the local model take over
-    // when it can't answer.
+    // Claude Haiku on an API key serves as selective escalation for events Jev
+    // is uncertain about (or skips), and as fallback when Jev isn't set up or
+    // can't answer. Never on a Claude plan, which serves only explanations the
+    // user asks for (mayUsePlan).
     const haiku =
       canRun(settings, keys, 'claude', 'label') === true && options.getAnthropicApiKey
         ? createAiRunner({
@@ -248,23 +270,10 @@ export function createVigilAi(options: VigilAiOptions): VigilAi {
           })
         : undefined;
     classifier = createEventClassifier({
-      ...(haiku ? { first: haiku } : {}),
+      ...(jevClient ? { jev: jevClient, jevAllowed } : {}),
+      ...(haiku ? { escalate: haiku } : {}),
       runner: labelRunner,
-      ...(jevVia
-        ? {
-            jev: createJevClient({
-              baseUrl: settings.jev.baseUrl,
-              model: settings.jev.model,
-              getApiKey: (jevVia.typesafe && options.getJevApiKey) || (async () => undefined),
-              ...(openRouterKey ? { getOpenRouterApiKey: openRouterKey } : {}),
-              log: options.log,
-              redaction: settings.redaction,
-            }),
-            ...(cap !== undefined && spent
-              ? { jevAllowed: async () => (await spent()) < cap }
-              : {}),
-          }
-        : {}),
+      runnerIsLocal: settings.mode !== 'cloud',
       maxEventsPerBatch: settings.classifier.maxEventsPerBatch,
       maxBatchesPerHour: settings.classifier.maxBatchesPerHour,
       maxCpuSecondsPerHour: settings.classifier.maxCpuSecondsPerHour,
@@ -277,6 +286,7 @@ export function createVigilAi(options: VigilAiOptions): VigilAi {
 
   return Object.assign(runner, {
     ...(classifier ? { classifier } : {}),
+    ...(jevClient ? { jev: { client: jevClient, allowed: jevAllowed } } : {}),
     listApiModels: () => api.listModels(),
   });
 }

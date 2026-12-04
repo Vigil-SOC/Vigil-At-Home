@@ -40,17 +40,17 @@ type NavItem = { id: string; label: string; icon: ReactNode };
 /** What everyone needs day to day. */
 const NAV: NavItem[] = [
   { id: 'home', label: 'Home', icon: <House size={16} /> },
+  { id: 'alerts', label: 'Alerts', icon: <Bell size={16} /> },
+  { id: 'rules', label: 'Rules', icon: <ListChecks size={16} /> },
   { id: 'history', label: 'History', icon: <HistoryIcon size={16} /> },
   { id: 'settings', label: 'Settings', icon: <SettingsIcon size={16} /> },
 ];
 
 /**
  * The detail behind what Vigil does: a collapsible Advanced group in the sidebar,
- * always reachable by route too (popups link to alerts).
+ * always reachable by route too.
  */
 export const ADVANCED_NAV: NavItem[] = [
-  { id: 'alerts', label: 'Alerts', icon: <Bell size={16} /> },
-  { id: 'rules', label: 'Rules', icon: <ListChecks size={16} /> },
   { id: 'agents', label: 'Agents', icon: <Bot size={16} /> },
   { id: 'pack', label: 'Pack', icon: <DogIcon size={16} /> },
   { id: 'activity', label: 'Activity', icon: <Activity size={16} /> },
@@ -164,7 +164,17 @@ export function AppShell({ initialRoute }: { initialRoute: string }) {
               key={n.id}
               item={n}
               current={section === n.id}
-              badge={n.id === 'home' ? (status?.badge ?? 0) + approvals : undefined}
+              {...(n.id === 'home'
+                ? { badge: approvals || undefined }
+                : n.id === 'alerts'
+                  ? { badge: status?.badge, badgeTitle: 'Alerts waiting for your decision' }
+                  : n.id === 'rules'
+                    ? {
+                        badge: status?.pendingSuggestions,
+                        calm: true,
+                        badgeTitle: 'Suggested rule changes waiting for your review',
+                      }
+                    : {})}
               onClick={() => go(n.id)}
             />
           ))}

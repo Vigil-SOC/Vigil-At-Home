@@ -21,11 +21,12 @@ export function ApiKeys({ view, setView }: { view: SetupView; setView: (v: Setup
     <Card>
       <SectionHead
         title="API keys"
-        sub={`Only needed if you don’t use Claude Code or Codex above, or want pay-per-use instead of your plan. Keys are encrypted with ${onLinux ? 'your desktop’s keyring' : 'your Mac’s Keychain'} and stay in Vigil’s main process; this window never sees them again.`}
+        sub={`Optional. An OpenRouter key adds Jev (fast calibrated event screening & rule-gap triage) plus cloud LLM fallback; an Anthropic key lets Claude explain new alerts automatically. Keys are encrypted with ${onLinux ? 'your desktop’s keyring' : 'your Mac’s Keychain'} and stay in Vigil’s main process; this window never sees them again.`}
       />
       {!view.canSaveKeys && (
         <div className="attn fair">
-          The macOS Keychain isn’t available, so keys can’t be saved safely right now.
+          {onLinux ? 'Your desktop keyring' : 'The macOS Keychain'} isn’t available, so keys can’t
+          be saved safely right now.
         </div>
       )}
       <div className="col" style={{ gap: 10 }}>

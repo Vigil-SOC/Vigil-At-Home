@@ -188,3 +188,112 @@ describe('rule scoring', () => {
     expect(score?.falsePerDay.developer.alerts).toBe(0);
   }, 30_000);
 });
+
+describe('four-arm comparison harness', () => {
+  it('builds deterministic held-out corpora, splits routine vs hard workday, redacts held-out IDs, and computes exact CIs/McNemar/AUROC', async () => {
+    const {
+      buildFourArmCorpus,
+      computeAuroc,
+      mcnemarExactP,
+      overlapAndSignificance,
+      scoreAiArm,
+      scoreRulesArm,
+      wilson95,
+    } = await import('./four-arm.js');
+    const a = buildFourArmCorpus({
+      split: 'heldout',
+      telemetry: 'sensors',
+      benignCount: 40,
+      measureFullWorkload: false,
+    });
+    const b = buildFourArmCorpus({
+      split: 'heldout',
+      telemetry: 'sensors',
+      benignCount: 40,
+      measureFullWorkload: false,
+    });
+    expect(a.events.map((e) => e.id)).toEqual(b.events.map((e) => e.id));
+    expect(a.counts.attackScenarios).toBe(25);
+    expect(a.counts.lookalikeScenarios).toBe(14);
+    expect(a.counts.workdayEvents).toBe(40);
+    expect(a.counts.routineWorkdayEvents + a.counts.hardWorkdayLookalikeEvents).toBe(40);
+    expect(a.rulesEvalMs).toBeLessThan(2000);
+
+    // Held-out ideal deduplicates repeated folder-level Dropbox file opens.
+    const ideal = buildFourArmCorpus({
+      split: 'heldout',
+      telemetry: 'ideal',
+      benignCount: 20,
+      measureFullWorkload: false,
+    });
+    expect(ideal.counts.lookalikeEvents).toBeLessThan(40);
+
+    const rules = scoreRulesArm(a);
+    expect(rules.flagged.attackScenariosCaught).toBeGreaterThanOrEqual(9);
+    // Held-out hygiene: no scenario ID strings on heldout split.
+    expect(rules.flagged.caughtScenarioIds).toBeUndefined();
+    expect(rules.flagged.routineWorkdayFpr).toBe(0);
+    expect(rules.flagged.lookalikesVisible).toBe(11);
+
+    // Production worthALook requires BOTH label === 'suspicious' AND score >= 0.6.
+    const fakeLabels = new Map(
+      a.events.map((e, idx) => [
+        e.id,
+        {
+          eventId: e.id,
+          label: idx === 0 ? ('unusual' as const) : ('benign' as const),
+          score: idx === 0 ? 0.65 : 0.05,
+          reason: 'test',
+          by: 'jev' as const,
+        },
+      ]),
+    );
+    const ai = scoreAiArm({
+      arm: 'jev',
+      label: 'Jev',
+      executionMode: 'measured',
+      corpus: a,
+      labels: fakeLabels,
+      batchMs: [100],
+      failedBatches: 0,
+      totalWallSeconds: 0.1,
+      inputTokens: 100,
+      outputTokens: 0,
+      costUsd: 0.001,
+      eventsSentToAi: a.events.length,
+      isHybrid: false,
+      includeWorthALook: true,
+      includeContinuousAuroc: true,
+    });
+    expect(ai.escalatedEvents).toBeUndefined();
+    expect(ai.worthALook?.attackEventsFlagged ?? 0).toBe(0);
+    expect(ai.worthALook?.stratifiedWorkdayFalseFlagged ?? 0).toBe(0);
+
+    const ov = overlapAndSignificance(a, {
+      rules: new Set(rules.flagged.caughtScenarioIndices),
+      jev: new Set([0, 1, 2]),
+      llm: new Set([0, 1, 2]),
+      jev_llm: new Set([0, 1, 2]),
+    });
+    expect('ids' in ov.rulesOnly).toBe(false);
+
+    expect(wilson95(17, 22)).toMatchObject({ rate: 0.7727 });
+    expect(mcnemarExactP(0, 0)).toBe(1);
+    expect(mcnemarExactP(10, 0)).toBeLessThan(0.01);
+    expect(
+      computeAuroc([
+        { positive: true, score: 0.9 },
+        { positive: true, score: 0.7 },
+        { positive: false, score: 0.5 },
+        { positive: false, score: 0.1 },
+      ]),
+    ).toBe(1);
+    expect(
+      computeAuroc([
+        { positive: true, score: 0.5 },
+        { positive: false, score: 0.5 },
+      ]),
+    ).toBe(0.5);
+    // Three corpus builds take about a minute on a hosted runner.
+  }, 180_000);
+});

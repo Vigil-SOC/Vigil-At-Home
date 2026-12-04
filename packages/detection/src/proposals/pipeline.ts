@@ -19,6 +19,39 @@ import {
 export type ProposalStatus =
   'rejected_by_checks' | 'awaiting_review' | 'approved' | 'rejected' | 'withdrawn';
 
+/** A stored classifier label for one event, used to compute deterministic Jev replay coverage. */
+export interface StoredEventLabel {
+  label: 'benign' | 'unusual' | 'suspicious';
+  score: number;
+  by: 'jev' | 'model';
+  probabilities?: { benign: number; unusual: number; suspicious: number } | undefined;
+  confidence?: number | undefined;
+}
+
+/** Deterministic overlap between a proposal's 14-day replay hits and stored Jev labels. */
+export interface ProposalJevCoverage {
+  /** Replay hits (new_rule) or hidden hits (tuning/retire) that Jev had labelled. */
+  checked: number;
+  /** Of those, how many Jev flagged unusual or suspicious. */
+  flagged: number;
+  /** Of those, how many Jev labelled suspicious. */
+  suspicious: number;
+  /** Average Jev P(suspicious) across Jev-flagged hits (0-1). */
+  avgSuspiciousProb?: number;
+  /** Of those, how many Jev rated benign. */
+  ratedBenign: number;
+  /** Average Jev P(benign) across Jev-benign hits (0-1). */
+  avgBenignProb?: number;
+}
+
+/** Advisory second opinion from Jev on a queued proposal's specificity. Never approves or rejects. */
+export interface ProposalJevReview {
+  verdict: 'targeted' | 'broad' | 'unclear';
+  probability: number;
+  confidence: number;
+  durationMs?: number;
+}
+
 export interface Proposal {
   id: string;
   /** new_rule adds a rule; tuning adds an exclusion; retire turns a rule down (shadow or off). */
@@ -48,6 +81,10 @@ export interface Proposal {
   retireTo?: 'alert' | 'shadow' | 'disabled';
   /** What approving it would stop catching, including look-alikes that would slip through. */
   impact?: ImpactReport;
+  /** Deterministic overlap between this proposal's replay hits and stored Jev labels. */
+  jev?: ProposalJevCoverage;
+  /** Advisory second opinion from Jev on this proposal's scope. Never rejects or approves. */
+  jevReview?: ProposalJevReview;
   /**
    * For a change drafted from alerts: every source alert's program (the same
    * change asked for again from another alert adds its own), each checked
@@ -150,6 +187,8 @@ export interface PipelineOptions {
   now?: () => number;
   /** Where approved rules are saved so they survive a restart. */
   repository?: { save(rule: DetectionRule, ts: number): void };
+  /** Looks up stored event labels by event ID, for deterministic Jev replay coverage. */
+  labelOf?: (eventId: string) => StoredEventLabel | undefined;
 }
 
 export const BLOCKED_EXCLUSION =
@@ -291,8 +330,9 @@ function canonical(v: unknown): string {
  * a live rule: approve() and reject() need a UserOrigin.
  */
 export class RulePipeline {
-  private readonly opts: Required<Omit<PipelineOptions, 'repository'>>;
+  private readonly opts: Required<Omit<PipelineOptions, 'repository' | 'labelOf'>>;
   private readonly repository: PipelineOptions['repository'];
+  private readonly labelOf: PipelineOptions['labelOf'];
 
   constructor(
     private readonly engine: DetectionEngine,
@@ -307,6 +347,65 @@ export class RulePipeline {
       now: opts.now ?? Date.now,
     };
     this.repository = opts.repository;
+    this.labelOf = opts.labelOf;
+  }
+
+  /**
+   * Intersect replay event IDs with stored Jev labels. Purely deterministic and
+   * local (zero network calls); never changes proposal status on its own.
+   */
+  private jevCoverage(eventIds: Iterable<string>): ProposalJevCoverage | undefined {
+    if (!this.labelOf) return undefined;
+    let checked = 0;
+    let flagged = 0;
+    let suspicious = 0;
+    let suspSum = 0;
+    let suspCount = 0;
+    let ratedBenign = 0;
+    let benignSum = 0;
+    let benignCount = 0;
+    for (const id of eventIds) {
+      const l = this.labelOf(id);
+      if (!l || l.by !== 'jev') continue;
+      checked++;
+      if (l.label === 'benign') {
+        ratedBenign++;
+        const pb = l.probabilities?.benign;
+        if (pb !== undefined) {
+          benignSum += pb;
+          benignCount++;
+        }
+      } else {
+        flagged++;
+        if (l.label === 'suspicious') suspicious++;
+        const ps = l.probabilities?.suspicious ?? l.score;
+        suspSum += ps;
+        suspCount++;
+      }
+    }
+    if (checked === 0) return undefined;
+    const cov: ProposalJevCoverage = { checked, flagged, suspicious, ratedBenign };
+    if (suspCount > 0) cov.avgSuspiciousProb = Number((suspSum / suspCount).toFixed(3));
+    if (benignCount > 0) cov.avgBenignProb = Number((benignSum / benignCount).toFixed(3));
+    return cov;
+  }
+
+  /**
+   * Attach an advisory Jev second opinion to a waiting proposal (and an
+   * optional broadness warning). Never alters status or overrides checks.
+   */
+  attachJevReview(id: string, review: ProposalJevReview, warning?: string): void {
+    const p = this.store.get(id);
+    if (!p || p.status !== 'awaiting_review') return;
+    const warnings =
+      warning && !p.lint.warnings.includes(warning)
+        ? [...p.lint.warnings, warning]
+        : p.lint.warnings;
+    this.store.put({
+      ...p,
+      jevReview: review,
+      lint: { ...p.lint, warnings },
+    });
   }
 
   /** Every proposal, newest first. Pending ones the threat lists now rule out are withdrawn first. */
@@ -627,6 +726,13 @@ export class RulePipeline {
       errors.push(
         `This rule caught ${threats} programs you or a threat list marked as malicious in the last ${this.opts.replayDays} days. It stays on.`,
       );
+    const jev = this.jevCoverage(before.hitEventIds);
+    const warnings: string[] = [];
+    if (jev && jev.suspicious > 0) {
+      warnings.push(
+        `Jev rated ${jev.suspicious} of the ${before.hitEventIds.size} hidden ${before.hitEventIds.size === 1 ? 'match' : 'matches'} as suspicious — double-check before turning this rule down.`,
+      );
+    }
     const proposal: Proposal = {
       id: newId(now),
       kind: 'retire',
@@ -639,8 +745,9 @@ export class RulePipeline {
       baseRuleVersion: base.version,
       retireTo: toMode,
       status: errors.length ? 'rejected_by_checks' : 'awaiting_review',
-      lint: { errors, warnings: [] },
+      lint: { errors, warnings },
       replay: before.report,
+      ...(jev ? { jev } : {}),
       hides: this.hashesOf(
         [...before.hitEventIds],
         before.report.windowStart,
@@ -660,7 +767,7 @@ export class RulePipeline {
       proposalId: proposal.id,
       status: proposal.status,
       errors,
-      warnings: [],
+      warnings,
       replay: before.report,
     };
   }
@@ -708,7 +815,11 @@ export class RulePipeline {
     if (lint.errors.length === 0) {
       const after = this.replay(p.rule);
       proposal.replay = after.report;
-      if (!p.base) proposal.impact = this.prove(undefined, p.rule);
+      if (!p.base) {
+        proposal.impact = this.prove(undefined, p.rule);
+        const jev = this.jevCoverage(after.hitEventIds);
+        if (jev) proposal.jev = jev;
+      }
       // A new AI rule that would pester the user goes back for narrowing rather than to them.
       if (p.kind === 'new_rule' && after.report.popupsPerDay > MAX_NEW_RULE_ALERTS_PER_DAY) {
         const seen = after.report.samples
@@ -732,6 +843,15 @@ export class RulePipeline {
           before.report.windowStart,
           before.report.windowEnd,
         );
+        const jev = this.jevCoverage(removed);
+        if (jev) {
+          proposal.jev = jev;
+          if (jev.suspicious > 0) {
+            lint.warnings.push(
+              `Jev rated ${jev.suspicious} of the ${removed.length} hidden ${removed.length === 1 ? 'match' : 'matches'} as suspicious — double-check before applying.`,
+            );
+          }
+        }
         proposal.hides = this.hashesOf(removed, before.report.windowStart, before.report.windowEnd);
         proposal.tuning = {
           hitsBefore: before.report.hits,

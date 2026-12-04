@@ -26,6 +26,11 @@ export function Popup({ initialId }: { initialId: string }) {
     return () => window.removeEventListener('keydown', onKey);
   }, []);
 
+  const [detail] = useLive(() => vigil.getAlertDetail(id), id);
+  const [status] = useLive(() => vigil.getStatus());
+  const [open] = useLive(() => vigil.listAlerts('open'));
+  const hasDetail = Boolean(detail);
+
   const card = useRef<HTMLDivElement>(null);
   useEffect(() => {
     const el = card.current;
@@ -34,11 +39,7 @@ export function Popup({ initialId }: { initialId: string }) {
     const ro = new ResizeObserver(fit);
     ro.observe(el);
     return () => ro.disconnect();
-  });
-
-  const [detail] = useLive(() => vigil.getAlertDetail(id), id);
-  const [status] = useLive(() => vigil.getStatus());
-  const [open] = useLive(() => vigil.listAlerts('open'));
+  }, [id, hasDetail]);
 
   if (!detail) return null;
   const { alert, actions, proposals } = detail;

@@ -84,6 +84,10 @@ export interface UsageRun {
   costUsd: number | null;
   /** Charged to one of the user's keys, as the runner decided. Absent on older runs. */
   billed?: boolean | undefined;
+  /** Wall-clock provider call latency in milliseconds, when measured. */
+  durationMs?: number | undefined;
+  /** Number of items evaluated in a batched call (e.g. events in a classify batch). */
+  itemCount?: number | undefined;
 }
 
 export interface UsageTotals {
@@ -107,6 +111,10 @@ export interface UsageTotals {
    * whether that login is a plan or pays per token (billed unknown).
    */
   loginUsd: number;
+  /** Median provider latency in ms across successful runs that recorded timing. */
+  medianDurationMs?: number | undefined;
+  /** Total items evaluated across batched runs (e.g. events labelled). */
+  itemsProcessed?: number | undefined;
 }
 
 export interface ProviderTotals extends UsageTotals {

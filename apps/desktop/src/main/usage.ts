@@ -40,6 +40,8 @@ export interface PromptLogLike {
   readonly outcome: string;
   readonly model?: string;
   readonly billed?: boolean;
+  readonly durationMs?: number;
+  readonly itemCount?: number;
   readonly usage?: {
     readonly inputTokens: number;
     readonly cachedInputTokens: number;
@@ -157,6 +159,12 @@ export function toRun(e: PromptLogLike): UsageRun | undefined {
           ? u.costUsd
           : null,
     ...(e.billed !== undefined ? { billed: e.billed } : {}),
+    ...(typeof e.durationMs === 'number' && Number.isFinite(e.durationMs) && e.durationMs >= 0
+      ? { durationMs: Math.round(e.durationMs) }
+      : {}),
+    ...(typeof e.itemCount === 'number' && Number.isFinite(e.itemCount) && e.itemCount > 0
+      ? { itemCount: Math.round(e.itemCount) }
+      : {}),
   };
 }
 
@@ -187,7 +195,11 @@ export function usageWindow(
   return { since: starts[0]!, until: now + 1, starts };
 }
 
-function emptyTotals(): UsageTotals {
+interface TotalsAcc extends UsageTotals {
+  durations: number[];
+}
+
+function emptyTotals(): TotalsAcc {
   return {
     runs: 0,
     failed: 0,
@@ -200,16 +212,24 @@ function emptyTotals(): UsageTotals {
     unpricedRuns: 0,
     billedUnpricedRuns: 0,
     loginUsd: 0,
+    itemsProcessed: 0,
+    durations: [],
   };
 }
 
-function add(t: UsageTotals, r: UsageRun): void {
+function add(t: TotalsAcc, r: UsageRun): void {
   t.runs += 1;
   if (!r.ok) t.failed += 1;
   t.inputTokens += r.inputTokens;
   t.cachedInputTokens += r.cachedInputTokens;
   t.outputTokens += r.outputTokens;
   t.totalTokens += r.inputTokens + r.cachedInputTokens + r.outputTokens;
+  if (r.ok && typeof r.durationMs === 'number' && Number.isFinite(r.durationMs)) {
+    t.durations.push(r.durationMs);
+  }
+  if (r.ok && typeof r.itemCount === 'number' && r.itemCount > 0) {
+    t.itemsProcessed = (t.itemsProcessed ?? 0) + r.itemCount;
+  }
   if (r.costUsd === null) {
     t.unpricedRuns += 1;
     if (chargedToKey(r)) t.billedUnpricedRuns += 1;
@@ -220,6 +240,23 @@ function add(t: UsageTotals, r: UsageRun): void {
   }
 }
 
+export function medianOf(values: readonly number[]): number | undefined {
+  if (values.length === 0) return undefined;
+  const sorted = [...values].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  return sorted.length % 2 === 1 ? sorted[mid]! : Math.round((sorted[mid - 1]! + sorted[mid]!) / 2);
+}
+
+function finishTotals(acc: TotalsAcc): UsageTotals {
+  const { durations, itemsProcessed, ...rest } = acc;
+  const medianDurationMs = medianOf(durations);
+  return {
+    ...rest,
+    ...(medianDurationMs !== undefined ? { medianDurationMs } : {}),
+    ...(itemsProcessed ? { itemsProcessed } : {}),
+  };
+}
+
 const share = (part: number, whole: number) => (whole > 0 ? part / whole : 0);
 
 export function buildReport(
@@ -228,9 +265,9 @@ export function buildReport(
   window: { since: number; until: number; starts: number[] },
 ): UsageReport {
   const totals = emptyTotals();
-  const providers = new Map<UsageProvider, UsageTotals>();
-  const models = new Map<string, UsageTotals & { provider: UsageProvider; model: string }>();
-  const purposes = new Map<UsagePurpose, UsageTotals>();
+  const providers = new Map<UsageProvider, TotalsAcc>();
+  const models = new Map<string, TotalsAcc & { provider: UsageProvider; model: string }>();
+  const purposes = new Map<UsagePurpose, TotalsAcc>();
   const periods: PeriodTotals[] = window.starts.map((start) => ({
     start,
     costUsd: 0,
@@ -273,7 +310,7 @@ export function buildReport(
     return t
       ? [
           {
-            ...t,
+            ...finishTotals(t),
             provider,
             costShare: share(t.costUsd, totals.costUsd),
             tokenShare: share(t.totalTokens, totals.totalTokens),
@@ -283,13 +320,19 @@ export function buildReport(
   });
   const modelRows: ModelTotals[] = [...models.values()]
     .map((m) => ({
-      ...m,
+      ...finishTotals(m),
+      provider: m.provider,
+      model: m.model,
       priced: m.unpricedRuns < m.runs,
       costShare: share(m.costUsd, totals.costUsd),
     }))
     .sort((a, b) => b.costUsd - a.costUsd || b.totalTokens - a.totalTokens);
   const purposeRows: PurposeTotals[] = [...purposes.entries()]
-    .map(([purpose, t]) => ({ ...t, purpose, costShare: share(t.costUsd, totals.costUsd) }))
+    .map(([purpose, t]) => ({
+      ...finishTotals(t),
+      purpose,
+      costShare: share(t.costUsd, totals.costUsd),
+    }))
     .sort((a, b) => b.costUsd - a.costUsd || b.totalTokens - a.totalTokens);
 
   return {
@@ -298,7 +341,7 @@ export function buildReport(
     since: window.since,
     until: window.until,
     periods,
-    totals: { ...totals, unpricedShare: share(totals.unpricedRuns, totals.runs) },
+    totals: { ...finishTotals(totals), unpricedShare: share(totals.unpricedRuns, totals.runs) },
     providers: providerRows,
     models: modelRows,
     purposes: purposeRows,

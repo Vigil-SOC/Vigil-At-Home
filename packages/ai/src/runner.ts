@@ -334,6 +334,7 @@ export function createAiRunner(deps: AiRunnerDeps): AiRunner {
         audit?: ToolAudit,
         detail?: string,
         usage?: RunUsage,
+        durationMs?: number,
       ) => {
         logId = entries++ === 0 ? runId : randomUUID();
         deps.log.record({
@@ -350,6 +351,7 @@ export function createAiRunner(deps: AiRunnerDeps): AiRunner {
           ...(detail ? { detail } : {}),
           ...(usage ? { usage } : {}),
           ...(usage?.model ? { model: usage.model } : {}),
+          ...(durationMs !== undefined ? { durationMs } : {}),
           ...billedField(provider, planOk),
         });
       };
@@ -403,15 +405,17 @@ export function createAiRunner(deps: AiRunnerDeps): AiRunner {
         let prompt = userPrompt;
         for (let attempt = 0; attempt < 2; attempt++) {
           const before = quota.snapshot(id);
+          const attemptStarted = now();
           const out = await runWithDeadline(
             adapter,
             { systemPrompt, userPrompt: prompt, jsonSchema, tools, mayUsePlan: planOk },
             signal,
           );
+          const durationMs = Math.max(0, now() - attemptStarted);
           quota.attribute(id, before);
 
           if (out === 'timeout') {
-            record(id, 'timeout');
+            record(id, 'timeout', undefined, undefined, undefined, durationMs);
             return { ok: false, reason: 'timeout', logId };
           }
           if (out.kind === 'quota') {
@@ -422,20 +426,20 @@ export function createAiRunner(deps: AiRunnerDeps): AiRunner {
               rejected: true,
               ...(out.resetsAt ? { resetsAt: out.resetsAt } : {}),
             });
-            record(id, 'quota', out.audit, undefined, out.usage);
+            record(id, 'quota', out.audit, undefined, out.usage, durationMs);
             lastReason = 'quota';
             break;
           }
           if (out.kind === 'error') {
             forget(id);
-            record(id, 'error', out.audit, out.message, out.usage);
+            record(id, 'error', out.audit, out.message, out.usage, durationMs);
             lastReason = 'error';
             lastDetail = out.message;
             break;
           }
           const parsed = request.output.safeParse(out.json);
           if (parsed.success) {
-            record(id, 'ok', out.audit, undefined, out.usage);
+            record(id, 'ok', out.audit, undefined, out.usage, durationMs);
             return {
               ok: true,
               value: parsed.data,
@@ -451,7 +455,7 @@ export function createAiRunner(deps: AiRunnerDeps): AiRunner {
           const detail = cutOff
             ? `The answer was not complete JSON (${out.usage?.outputTokens ?? '?'} output tokens), ending: ${JSON.stringify(out.json.slice(-120))}`
             : parsed.error.message;
-          record(id, 'invalid_output', out.audit, detail, out.usage);
+          record(id, 'invalid_output', out.audit, detail, out.usage, durationMs);
           lastReason = 'invalid_output';
           lastDetail = detail;
           prompt = cutOff

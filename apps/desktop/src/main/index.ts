@@ -328,6 +328,7 @@ function start(): void {
   });
   if (!demo) core.usage.setLimitsSource(() => ai.limits());
   core.aiNotice = () => ai.offNotice();
+  core.jevPulse = (since) => ai.jevHomePulse(since);
   ai.on('changed', () => windows.broadcast('changed'));
   ai.explainAlertsFrom(core);
   ai.labelEventsFrom(core);

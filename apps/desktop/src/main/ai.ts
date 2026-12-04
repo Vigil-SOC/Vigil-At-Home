@@ -12,7 +12,9 @@ import {
   canRun,
   candidatesFor,
   isLocalWriter,
+  JEV_LABELS,
   jevRoute,
+  switchedOn,
   whoRuns,
   type AiKeysSaved,
   type LocalModel,
@@ -20,6 +22,7 @@ import {
   type AiPurpose,
   type AiSettings,
   type ExecutablePin,
+  type JevChoiceQuestion,
   type PinStore,
   type PromptLogEntry,
   type ProviderId,
@@ -29,7 +32,7 @@ import {
   type VigilAiOptions,
 } from '@vigil/ai';
 import type { AiAssessment, Alert, SensorEvent } from '@vigil/core';
-import type { AnalyzeRunner } from '@vigil/detection';
+import type { AnalyzeRunner, JevRuleTriage } from '@vigil/detection';
 import { localNames } from '@vigil/ai/redact';
 import {
   AiPrefs,
@@ -39,8 +42,9 @@ import {
   type AiProvider,
   type AiProviderView,
   type AiView,
+  type JevStatsView,
 } from '../shared/ai.js';
-import type { AlertDetail, EventOutcome } from '../shared/ipc.js';
+import type { AlertDetail, EventOutcome, StatusView } from '../shared/ipc.js';
 import type { HelperHeld } from '../shared/agents.js';
 import type { DogNoteInput, HelperId, NoteUsage } from '../shared/pack.js';
 import type { PackAi } from './pack/service.js';
@@ -51,7 +55,7 @@ import { labelKey } from './label-filter.js';
 import { SLOW_RULE } from './slow-rule.js';
 import { TEST_RULE } from './test-alert.js';
 import { WORTH_A_LOOK_RULE, WorthALook } from './worth-a-look.js';
-import { monthStart, sumCost, toRun, type UsageService } from './usage.js';
+import { medianOf, monthStart, sumCost, toRun, type UsageService } from './usage.js';
 import { isKeyBilled } from '../shared/usage.js';
 
 const KEY_PREFS = 'ai.prefs';
@@ -279,6 +283,8 @@ export class AiBridge extends EventEmitter<{
   private labellerShowTimer: ReturnType<typeof setTimeout> | undefined;
   /** When labelling last sent a batch, kept when the runner is rebuilt. */
   private readonly labelClock: { lastSentAt?: number } = {};
+  /** Most recent Jev failure since the last successful Jev call, so UI never says "Ready" while failing. */
+  private lastJevError: { at: number; detail: string } | undefined;
 
   constructor(private readonly o: AiBridgeOptions) {
     super();
@@ -309,6 +315,7 @@ export class AiBridge extends EventEmitter<{
     } else if (localModel !== undefined) next = { ...next, localModel };
     this.o.store.setSetting(KEY_PREFS, AiPrefs.parse(next));
     this.cachedPrefs = undefined;
+    if (patch.jev !== undefined) this.lastJevError = undefined;
     this.emit('changed');
     return this.prefs();
   }
@@ -506,6 +513,7 @@ export class AiBridge extends EventEmitter<{
     // A key saved or removed changes what runs (Jev, Claude Haiku), so it rebuilds too.
     const key = JSON.stringify({ settings, keys: this.o.keys.list() });
     if (this.instance?.key === key) return this.instance.ai;
+    if (this.instance) this.lastJevError = undefined;
     const keyOf = (p: ApiKeyProvider) => async () => this.o.keys.get(p)?.key;
     const api = this.apiConnection();
     const ai = (this.o.create ?? createVigilAi)({
@@ -534,6 +542,10 @@ export class AiBridge extends EventEmitter<{
     if (entry.purpose === 'explain') {
       if (entry.provider === null) this.hold('explainer', heldWhy(entry.outcome, entry.detail));
       else if (entry.outcome === 'ok') this.unhold('explainer');
+    }
+    if (entry.provider === 'jev') {
+      if (entry.outcome === 'ok') this.lastJevError = undefined;
+      else this.lastJevError = { at: entry.at, detail: entry.detail ?? whyNot(entry.outcome) };
     }
     if (entry.model) {
       this.models.set(entry.id, entry.model);
@@ -645,10 +657,10 @@ export class AiBridge extends EventEmitter<{
     const saved = this.o.keys.list();
     const api = this.apiConnection();
     const route =
-      !settings.jev.enabled || settings.mode === 'local'
-        ? undefined
-        : jevRoute(settings, this.savedKeys());
+      switchedOn(settings, 'jev') === undefined ? jevRoute(settings, this.savedKeys()) : undefined;
     const jevVia = route?.typesafe ? 'typesafe' : route?.openrouter ? 'openrouter' : null;
+    const jevStats = this.jev24hStats();
+    const jevFailing = !!(jevVia && this.lastJevError);
     providers.push({
       provider: 'jev',
       name: NAMES.jev,
@@ -657,14 +669,20 @@ export class AiBridge extends EventEmitter<{
         ? 'disabled'
         : settings.mode === 'local'
           ? 'disabled'
-          : jevVia
-            ? 'ready'
-            : 'needs_setup',
-      ...(jevVia
-        ? { detail: jevVia === 'typesafe' ? 'Uses your TypeSafe key' : 'Uses your OpenRouter key' }
-        : this.prefs().jev && settings.mode !== 'local'
-          ? { detail: 'Add an OpenRouter or TypeSafe key' }
-          : {}),
+          : jevFailing
+            ? 'error'
+            : jevVia
+              ? 'ready'
+              : 'needs_setup',
+      ...(jevFailing
+        ? { detail: this.lastJevError!.detail }
+        : jevVia
+          ? {
+              detail: jevVia === 'typesafe' ? 'Uses your TypeSafe key' : 'Uses your OpenRouter key',
+            }
+          : this.prefs().jev && settings.mode !== 'local'
+            ? { detail: 'Add an OpenRouter or TypeSafe key' }
+            : {}),
       canSignIn: false,
       canShareSignIn: false,
       signInShared: false,
@@ -679,6 +697,7 @@ export class AiBridge extends EventEmitter<{
         .join(','),
     );
     const mode = this.o.mode();
+    const lastLabeller = this.lastLabellerRun();
     return {
       ...(mode ? { mode } : {}),
       prefs: this.prefs(),
@@ -687,8 +706,86 @@ export class AiBridge extends EventEmitter<{
       anthropicKey: !!saved.anthropic,
       localModels: settings.mode === 'cloud' ? [] : await localModels(settings.ollama.baseUrl),
       jevVia,
+      ...(jevStats ? { jevStats } : {}),
+      ...(lastLabeller ? { lastLabeller } : {}),
       ...offView(this.offFix()),
       checkedAt: this.now(),
+    };
+  }
+
+  /** Real last-24h Jev stats from stored ai_runs and event labels, for Settings › AI. */
+  private jev24hStats(): JevStatsView | undefined {
+    const since = this.now() - 24 * 60 * 60 * 1000;
+    const runs = this.o.store.listAiRuns(since).filter((r) => r.provider === 'jev');
+    const counts = this.o.store.jevLabelCounts(since);
+    if (runs.length === 0 && counts.total === 0 && !this.lastJevError) return undefined;
+    const okRuns = runs.filter((r) => r.ok);
+    const classifyRuns = okRuns.filter((r) => r.purpose === 'classify');
+    const durations = okRuns
+      .map((r) => r.durationMs)
+      .filter((d): d is number => typeof d === 'number');
+    const medianMs = medianOf(durations);
+    const eventsFromRuns = classifyRuns.reduce((sum, r) => sum + (r.itemCount ?? 0), 0);
+    const lastRunAt = runs.reduce<number | undefined>(
+      (max, r) => (max === undefined || r.at > max ? r.at : max),
+      undefined,
+    );
+    return {
+      runs24h: runs.length,
+      failed24h: runs.length - okRuns.length,
+      events24h: Math.max(counts.total, eventsFromRuns),
+      flagged24h: counts.flagged,
+      ...(medianMs !== undefined ? { medianMs } : {}),
+      costUsd24h: sumCost(runs),
+      ...(lastRunAt !== undefined ? { lastRunAt } : {}),
+      ...(this.lastJevError ? { lastError: this.lastJevError.detail } : {}),
+    };
+  }
+
+  /** Most recent successful classify run, so Settings › AI can show which model actually ran. */
+  private lastLabellerRun(): AiView['lastLabeller'] {
+    const since = this.now() - 7 * 24 * 60 * 60 * 1000;
+    const runs = this.o.store.listAiRuns(since).filter((r) => r.purpose === 'classify' && r.ok);
+    const last = runs.at(-1);
+    if (!last) return undefined;
+    return {
+      provider: last.provider,
+      ...(last.model ? { model: last.model } : {}),
+      at: last.at,
+      ...(last.durationMs !== undefined ? { durationMs: last.durationMs } : {}),
+    };
+  }
+
+  /** Quiet real-telemetry pulse of Jev activity today, for the Home status card. */
+  jevHomePulse(since: number): StatusView['jev'] {
+    const settings = this.settings();
+    const active =
+      switchedOn(settings, 'jev') === undefined &&
+      settings.classifier.enabled &&
+      jevRoute(settings, this.savedKeys()) !== undefined;
+    const runs = this.o.store.listAiRuns(since).filter((r) => r.provider === 'jev');
+    const counts = this.o.store.jevLabelCounts(since);
+    if (!active && runs.length === 0 && counts.total === 0) return undefined;
+    const okRuns = runs.filter((r) => r.ok);
+    const classifyRuns = okRuns.filter((r) => r.purpose === 'classify');
+    const durations = okRuns
+      .map((r) => r.durationMs)
+      .filter((d): d is number => typeof d === 'number');
+    const medianMs = medianOf(durations);
+    const eventsFromRuns = classifyRuns.reduce((sum, r) => sum + (r.itemCount ?? 0), 0);
+    const lastAt = okRuns.reduce<number | undefined>(
+      (max, r) => (max === undefined || r.at > max ? r.at : max),
+      undefined,
+    );
+    return {
+      active,
+      eventsToday: Math.max(counts.total, eventsFromRuns),
+      flaggedToday: counts.flagged,
+      ...(medianMs !== undefined ? { medianMs } : {}),
+      costTodayUsd: sumCost(runs),
+      ...(lastAt !== undefined ? { lastAt } : {}),
+      failedToday: runs.length - okRuns.length,
+      ...(this.lastJevError ? { lastError: this.lastJevError.detail } : {}),
     };
   }
 
@@ -753,6 +850,7 @@ export class AiBridge extends EventEmitter<{
   /** Drops the runner so the next use probes every provider afresh. */
   private forget(): void {
     this.instance = undefined;
+    this.lastJevError = undefined;
     this.emit('changed');
   }
 
@@ -823,11 +921,143 @@ export class AiBridge extends EventEmitter<{
   reviewRulesFrom(core: Pick<VigilCore, 'scheduler' | 'detector'>): void {
     const detector = core.detector;
     if (!detector) return;
-    detector.attachReviewer(() => this.ruleReviewRunner(), this.o.isBusy);
+    detector.attachReviewer(
+      () => this.ruleReviewRunner(),
+      this.o.isBusy,
+      () => this.jevRuleTriage(),
+    );
     core.scheduler.every('rule-review', REVIEW_CHECK_MS, async () => {
       const out = await detector.reviewRules();
       if (out.ran) this.emit('changed');
     });
+  }
+
+  /**
+   * System One (Jev) triage hooks for the rule-suggestion engine: pre-ranks
+   * gap candidates, measures proactive noise on alert/shadow rules, and offers
+   * an advisory second opinion on queued proposals. Every call goes through
+   * `createJevClient().decide()` so redaction, logging and monthly cap hold.
+   */
+  jevRuleTriage(): JevRuleTriage | undefined {
+    const jev = this.ai().jev;
+    if (!jev) return undefined;
+    return {
+      scoreGapCandidates: async (items) => {
+        if (items.length === 0 || !(await jev.allowed())) return undefined;
+        const state = Object.fromEntries(items.map((it) => [it.key, it.line]));
+        const questions: Record<string, JevChoiceQuestion> = Object.fromEntries(
+          items.map((it) => [
+            it.key,
+            {
+              type: 'choice',
+              instructions: `The state lists redacted candidate behaviors on one person's Mac that no security rule currently covers. How risky is candidate ${it.key}?`,
+              criteria: JEV_LABELS,
+            },
+          ]),
+        );
+        const res = await jev.client.decide(state, questions, {
+          purpose: 'analyze',
+          urgency: 'background',
+          itemCount: items.length,
+          systemSummary: 'Jev pre-ranked unmatched rule-gap candidates before rule review.',
+        });
+        if (!res.ok) return undefined;
+        const out: Record<
+          string,
+          { label: 'benign' | 'unusual' | 'suspicious'; pSuspicious: number; confidence: number }
+        > = {};
+        for (const it of items) {
+          const a = res.answers[it.key];
+          if (!a) continue;
+          if (a.choice !== 'benign' && a.choice !== 'unusual' && a.choice !== 'suspicious')
+            continue;
+          out[it.key] = {
+            label: a.choice,
+            pSuspicious: Number((a.probabilities.suspicious ?? 0).toFixed(3)),
+            confidence: Number(a.confidence.toFixed(3)),
+          };
+        }
+        return out;
+      },
+      scoreRuleNoise: async (samples) => {
+        if (samples.length === 0 || !(await jev.allowed())) return undefined;
+        const state = Object.fromEntries(
+          samples.map((s) => [s.key, { rule: s.ruleName, event: s.line }]),
+        );
+        const criteria = {
+          benign_false_positive:
+            'Normal, expected activity on a personal Mac that triggered a noisy rule (false positive).',
+          genuinely_suspicious:
+            'Genuinely risky or attacker-like behavior that the rule was right to flag.',
+          ambiguous: 'Not enough context to tell whether this match is benign or suspicious.',
+        } as const;
+        const questions: Record<string, JevChoiceQuestion> = Object.fromEntries(
+          samples.map((s) => [
+            s.key,
+            {
+              type: 'choice',
+              instructions: `Event ${s.key} matched an alert/shadow detection rule on a personal Mac. Is this match a benign false positive or genuinely suspicious?`,
+              criteria,
+            },
+          ]),
+        );
+        const res = await jev.client.decide(state, questions, {
+          purpose: 'analyze',
+          urgency: 'background',
+          itemCount: samples.length,
+          systemSummary: 'Jev sampled recent rule matches to detect noisy alert/shadow rules.',
+        });
+        if (!res.ok) return undefined;
+        const out: Record<string, { benign: boolean; pBenign: number; confidence: number }> = {};
+        for (const s of samples) {
+          const a = res.answers[s.key];
+          if (!a) continue;
+          out[s.key] = {
+            benign: a.choice === 'benign_false_positive',
+            pBenign: Number((a.probabilities.benign_false_positive ?? 0).toFixed(3)),
+            confidence: Number(a.confidence.toFixed(3)),
+          };
+        }
+        return out;
+      },
+      reviewProposal: async (proposal) => {
+        if (!(await jev.allowed())) return undefined;
+        const criteria = {
+          targeted:
+            'Narrow, specific change tied to clear indicators or behavior with low risk of noise or hiding real threats.',
+          broad:
+            'Overly broad condition or exclusion that would match ordinary apps or hide unrelated attacks.',
+          unclear: 'Insufficient evidence to judge whether the scope is narrow or broad.',
+        } as const;
+        const res = await jev.client.decide(
+          { proposal },
+          {
+            scope: {
+              type: 'choice',
+              instructions:
+                'Evaluate the proposed detection-rule change in state.proposal. Is its scope narrowly targeted or overly broad?',
+              criteria,
+            },
+          },
+          {
+            purpose: 'analyze',
+            urgency: 'background',
+            itemCount: 1,
+            systemSummary: 'Jev gave an advisory scope check on a queued rule suggestion.',
+          },
+        );
+        if (!res.ok) return undefined;
+        const a = res.answers.scope;
+        if (!a || (a.choice !== 'targeted' && a.choice !== 'broad' && a.choice !== 'unclear'))
+          return undefined;
+        return {
+          verdict: a.choice,
+          probability: Number((a.probabilities[a.choice] ?? 0).toFixed(3)),
+          confidence: Number(a.confidence.toFixed(3)),
+          durationMs: res.durationMs,
+        };
+      },
+    };
   }
 
   /** The runner for rule reviews, or undefined when no cloud AI may run them. */
@@ -930,10 +1160,21 @@ export class AiBridge extends EventEmitter<{
         reason: l.reason.slice(0, 300),
         by: l.by,
         at,
+        ...(l.tier ? { tier: l.tier } : {}),
+        ...(l.probabilities ? { probabilities: l.probabilities } : {}),
+        ...(l.confidence !== undefined ? { confidence: l.confidence } : {}),
+        ...(l.model ? { model: l.model.slice(0, 200) } : {}),
+        ...(l.durationMs !== undefined ? { durationMs: Math.round(l.durationMs) } : {}),
+        ...(l.escalated ? { escalated: true } : {}),
       },
     }));
     store.setEventLabels(labelled);
-    this.emit('note', 'labeller', labelNote(batch, result.labels));
+    const meta = result.logId ? this.ranOn(result.logId) : {};
+    this.emit('note', 'labeller', {
+      ...labelNote(batch, result.labels, result.durationMs),
+      ...meta,
+      ...(result.model && !meta.model ? { model: result.model } : {}),
+    });
     if (this.worthALook) {
       const byId = new Map(batch.map((e) => [e.id, e]));
       for (const l of labelled) {
@@ -1205,17 +1446,22 @@ function reviewReasons(value: unknown): string[] {
 function labelNote(
   batch: readonly SensorEvent[],
   labels: readonly { eventId: string; label: string; score: number; reason: string; by: string }[],
+  durationMs?: number,
 ): Omit<DogNoteInput, 'dog'> {
   const byId = new Map(batch.map((e) => [e.id, e]));
   const flagged = labels.filter((l) => l.label !== 'benign' && l.reason.trim());
+  const timing =
+    durationMs !== undefined
+      ? ` (${durationMs < 1000 ? `${durationMs} ms` : `${(durationMs / 1000).toFixed(1)} s`})`
+      : '';
   return {
     kind: 'label',
     ok: true,
     ask: `Label ${batch.length} new event${batch.length === 1 ? '' : 's'}`,
     lookedAt: batch.map(describeEvent),
     answer: flagged.length
-      ? `${flagged.length} of ${labels.length} stood out`
-      : `All ${labels.length} looked routine`,
+      ? `${flagged.length} of ${labels.length} stood out${timing}`
+      : `All ${labels.length} looked routine${timing}`,
     reasons: flagged.map((l) => {
       const e = byId.get(l.eventId);
       return `${e ? describeEvent(e) : 'An event'} (${l.label}): ${l.reason}`;

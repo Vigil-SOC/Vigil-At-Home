@@ -62,17 +62,19 @@ export function HomeView({ go }: { go: (r: string) => void }) {
   // The shell's banner covers setup that was never finished; this covers finishing early.
   const setupLeft = setup?.finished ? protectionLeft(setup.steps) : [];
   const allNeeds = needsRows((alerts ?? []).filter(needsDecision));
-  // The biggest pile gets Scout's card instead of a row.
-  const bigPile = allNeeds.reduce<(typeof allNeeds)[number] | undefined>(
+  const [pack] = usePack({ settings: false });
+  const lead = pack?.dogs.find((d) => d.role === 'lead');
+  // The biggest pile gets Scout's card instead of a row, but ONLY when Scout
+  // can actually render; while Pack is still loading, keep it as a normal row.
+  const candidatePile = allNeeds.reduce<(typeof allNeeds)[number] | undefined>(
     (best, r) =>
       (r.count ?? 0) >= SCOUT_PILE_MIN && (r.count ?? 0) > (best?.count ?? 0) ? r : best,
     undefined,
   );
-  const needs = allNeeds.filter((r) => r !== bigPile);
+  const bigPile = lead && pack ? candidatePile : undefined;
+  const needs = bigPile ? allNeeds.filter((r) => r !== bigPile) : allNeeds;
   const noticed = (alerts ?? []).filter(isNoticed);
   const allRunning = !!status && status.sensors.every((s) => s.state === 'ok');
-  const [pack] = usePack({ settings: false });
-  const lead = pack?.dogs.find((d) => d.role === 'lead');
   // Ears up for a decision, or for protection that has stopped; a layer that
   // was never installed is the status line's to explain, not a reason to fret.
   const showLayers = () => {
@@ -131,6 +133,67 @@ export function HomeView({ go }: { go: (r: string) => void }) {
               <ChevronRight size={14} aria-hidden />
             </button>
           </div>
+          {status.jev && (
+            <div className="row spread" style={{ flexWrap: 'wrap', gap: 8 }}>
+              <span className="t-small watch-line">
+                {status.jev.lastError && status.jev.eventsToday === 0 ? (
+                  <>Jev isn’t answering right now ({status.jev.lastError}).</>
+                ) : status.jev.eventsToday > 0 ? (
+                  <>
+                    Jev screened {status.jev.eventsToday.toLocaleString()}{' '}
+                    {status.jev.eventsToday === 1 ? 'unmatched event' : 'unmatched events'} today
+                    {status.jev.flaggedToday > 0
+                      ? ` · ${status.jev.flaggedToday} stood out`
+                      : ' · all routine'}
+                    {status.jev.medianMs !== undefined
+                      ? ` · median ${status.jev.medianMs < 1000 ? `${status.jev.medianMs} ms` : `${(status.jev.medianMs / 1000).toFixed(1)} s`}`
+                      : ''}
+                    {status.jev.costTodayUsd > 0
+                      ? ` · ${status.jev.costTodayUsd < 0.005 ? '<$0.01' : `$${status.jev.costTodayUsd.toFixed(2)}`}`
+                      : ''}
+                    {status.jev.lastAt ? ` · latest ${timeAgo(status.jev.lastAt)}` : ''}
+                  </>
+                ) : (
+                  <>Jev is on and waiting for unmatched events to screen.</>
+                )}
+              </span>
+              <button
+                type="button"
+                className="btn sm ghost"
+                onClick={() =>
+                  go(
+                    status.jev!.lastError && status.jev!.eventsToday === 0
+                      ? 'settings/ai'
+                      : status.jev!.flaggedToday > 0
+                        ? 'activity/flagged'
+                        : 'activity/jev',
+                  )
+                }
+              >
+                {status.jev.lastError && status.jev.eventsToday === 0
+                  ? 'Check AI settings'
+                  : status.jev.flaggedToday > 0
+                    ? 'See flagged events'
+                    : 'See Jev in Activity'}
+                <ChevronRight size={14} aria-hidden />
+              </button>
+            </div>
+          )}
+          {(status.pendingSuggestions ?? 0) > 0 && (
+            <div className="row spread home-why" style={{ flexWrap: 'wrap', gap: 8 }} role="status">
+              <span className="t-small">
+                {status.pendingSuggestions}{' '}
+                {status.pendingSuggestions === 1
+                  ? 'suggested rule change is'
+                  : 'suggested rule changes are'}{' '}
+                waiting for your review. Nothing changes until you accept.
+              </span>
+              <button type="button" className="btn sm ghost" onClick={() => go('rules')}>
+                Review rules
+                <ChevronRight size={14} aria-hidden />
+              </button>
+            </div>
+          )}
           {status.reasons.length > 0 && (
             // One line: the Protection card below lists every layer, so the list isn't repeated here.
             <div className="row wrap home-why" style={{ gap: 8 }}>

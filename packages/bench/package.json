@@ -12,7 +12,8 @@
     "typecheck": "tsc -p tsconfig.json",
     "bench": "vitest run --config vitest.config.ts src/detection.run.ts src/preflight.run.ts",
     "bench:labels": "vitest run --config vitest.config.ts src/labels.run.ts",
-    "bench:review": "vitest run --config vitest.config.ts src/review.run.ts"
+    "bench:review": "vitest run --config vitest.config.ts src/review.run.ts",
+    "bench:four-arm": "vitest run --config vitest.config.ts src/four-arm.run.ts"
   },
   "dependencies": {
     "@vigil/ai": "workspace:*",

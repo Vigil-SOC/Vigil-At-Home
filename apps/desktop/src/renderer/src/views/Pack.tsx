@@ -50,6 +50,7 @@ import { useToast } from '../components/Toasts';
 import { STARTERS, contextStarter, leadChat, sendsOnEnter, useLeadChat } from '../lead-chat';
 import { Button, Card, Chip, Segmented } from '../components/ui';
 import { timeAgo } from '../format';
+import { computer } from '../platform';
 import '../styles/dog.css';
 import '../styles/pack.css';
 import { PageHead } from './AppShell';
@@ -315,7 +316,7 @@ export function LeadConversation({
   reload,
   context,
   autoFocus,
-  openSettings = () => (location.hash = 'settings'),
+  openSettings = () => (location.hash = 'settings/ai'),
 }: {
   pack: PackView;
   reload: () => void;
@@ -347,8 +348,8 @@ export function LeadConversation({
         {pack.chat.length === 0 && (
           <div className="lead-empty col">
             <span className="t-small">
-              Ask {lead.name} about this Mac, or describe a job and {lead.name} will find the right
-              dog for it.
+              Ask {lead.name} about this {computer}, or describe a job and {lead.name} will find the
+              right dog for it.
             </span>
             <div className="row wrap" style={{ gap: 6 }}>
               {[contextStarter(context), ...STARTERS]

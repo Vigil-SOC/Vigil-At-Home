@@ -88,6 +88,18 @@ export interface AiProviderView {
   signInShared: boolean;
 }
 
+/** Real last-24h Jev activity from Vigil's prompt log and event labels. */
+export interface JevStatsView {
+  runs24h: number;
+  failed24h: number;
+  events24h: number;
+  flagged24h: number;
+  medianMs?: number;
+  costUsd24h: number;
+  lastRunAt?: number;
+  lastError?: string;
+}
+
 export interface AiView {
   /** Where AI runs, as chosen in setup. Unset until setup picks one. */
   mode?: SetupMode;
@@ -101,6 +113,10 @@ export interface AiView {
   localModels: string[];
   /** How Jev is reached: the OpenRouter key, its own TypeSafe key, or not at all. */
   jevVia: 'openrouter' | 'typesafe' | null;
+  /** Real last-24h Jev activity and health, for the Jev row in Settings › AI. */
+  jevStats?: JevStatsView;
+  /** Which provider ran the most recent successful labelling batch, when known. */
+  lastLabeller?: { provider: AiProvider; model?: string; at: number; durationMs?: number };
   /** Set when the switches leave the AI unable to work (AiBridge.offNotice). */
   off?: string;
   /** What the button under that notice switches on, when one change fixes it. */

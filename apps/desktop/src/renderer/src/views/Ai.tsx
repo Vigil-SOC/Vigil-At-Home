@@ -14,6 +14,8 @@ import {
   type MarkState,
 } from '../components/ui';
 import { computer } from '../platform';
+import { timeAgo } from '../format';
+import { formatLatency, formatUsd } from './usage-format';
 
 const MARK: Record<AiProviderView['state'], MarkState> = {
   ready: 'done',
@@ -66,13 +68,16 @@ export function AiSection() {
     }
   }, []);
   useEffect(() => void load(), [load]);
-  // Home’s "Open AI settings" opens Settings at this card.
+  // Home’s and Rules’ "Open AI settings" scrolls right to this card, even if Settings is already open.
   const card = useRef<HTMLDivElement>(null);
   const loaded = view !== undefined;
   useEffect(() => {
-    if (loaded && location.hash === '#settings/ai') {
-      card.current?.scrollIntoView({ block: 'start' });
-    }
+    const scrollIfAi = () => {
+      if (location.hash === '#settings/ai') card.current?.scrollIntoView({ block: 'start' });
+    };
+    if (loaded) scrollIfAi();
+    window.addEventListener('hashchange', scrollIfAi);
+    return () => window.removeEventListener('hashchange', scrollIfAi);
   }, [loaded]);
 
   const setPref = async (patch: AiPrefsPatch) => {
@@ -97,6 +102,9 @@ export function AiSection() {
         </div>
         <div className="ai-used">{usedFor(p, view)}</div>
         <div className="ai-sub">{describe(p, view)}</div>
+        {p.provider === 'jev' && view.jevStats && (
+          <div className="ai-sub">{jevStatsLine(view.jevStats)}</div>
+        )}
         {p.provider === 'claude' && view.prefs.claude && (
           <div className="ai-plan">
             <Segmented
@@ -220,7 +228,17 @@ export function AiSection() {
           </ul>
           <h4 className="ai-group">Labels events no rule matched</h4>
           <p className="ai-sub ai-group-sub">
-            {labellingText(view)} Hints only: nothing is blocked or allowed because of a label.
+            {labellingOrderLine(view)} Hints only: nothing is blocked or allowed because of a label.
+            {view.lastLabeller && (
+              <>
+                {' '}
+                Last batch: {providerDisplayName(view.lastLabeller.provider)}
+                {view.lastLabeller.durationMs !== undefined
+                  ? ` (${formatLatency(view.lastLabeller.durationMs)})`
+                  : ''}
+                , {timeAgo(view.lastLabeller.at)}.
+              </>
+            )}
           </p>
           <div className="ai-option">
             <div className="ai-main">
@@ -278,31 +296,87 @@ export function AiSection() {
   );
 }
 
-/** Claude Haiku labels first when Claude is on with an Anthropic API key, outside local mode. */
+/** Claude Haiku escalates uncertain Jev events (or takes over) when Claude is on with an Anthropic API key. */
 function haikuLabels(view: AiView): boolean {
   return view.prefs.labelling && view.prefs.claude && view.anthropicKey && view.mode !== 'local';
+}
+
+function providerDisplayName(p: AiProviderView['provider']): string {
+  return {
+    jev: 'Jev',
+    claude: 'Claude Haiku',
+    codex: 'Codex',
+    api: 'Cloud API',
+    ollama: 'Local model',
+  }[p];
+}
+
+function jevStatsLine(s: NonNullable<AiView['jevStats']>): string {
+  const parts: string[] = [];
+  if (s.events24h > 0) {
+    parts.push(`Last 24 h: ${s.events24h.toLocaleString()} events`);
+    parts.push(s.flagged24h > 0 ? `${s.flagged24h} stood out` : 'all routine');
+    if (s.medianMs !== undefined) parts.push(`median ${formatLatency(s.medianMs)}`);
+    if (s.costUsd24h > 0) parts.push(formatUsd(s.costUsd24h));
+  } else if (s.runs24h > 0) {
+    parts.push(`Last 24 h: ${s.runs24h} ${s.runs24h === 1 ? 'call' : 'calls'}`);
+    if (s.medianMs !== undefined) parts.push(`median ${formatLatency(s.medianMs)}`);
+  }
+  if (s.failed24h > 0) parts.push(`${s.failed24h} failed`);
+  return parts.join(' · ');
+}
+
+/**
+ * Clear ordered chain showing exactly who labels unmatched events and in what
+ * priority: Jev first (System One), Claude Haiku for uncertain events or
+ * fallback, then the local model (or cloud apps in cloud mode).
+ */
+function labellingOrderLine(view: AiView): string {
+  if (!view.prefs.labelling) return 'Event labelling is off.';
+  if (view.mode === 'local') {
+    return `Order: 1. Local model on this ${computer}.`;
+  }
+  const steps: string[] = [];
+  if (view.jevVia && view.prefs.jev) steps.push('Jev (first pass)');
+  if (haikuLabels(view))
+    steps.push(
+      view.jevVia && view.prefs.jev ? 'Claude Haiku (uncertain events & fallback)' : 'Claude Haiku',
+    );
+  if (view.mode === 'cloud') {
+    steps.push('Cloud apps above (fallback)');
+  } else {
+    steps.push(`Local model on this ${computer}${steps.length ? ' (fallback)' : ''}`);
+  }
+  const chain = steps.map((s, i) => `${i + 1}. ${s}`).join(' → ');
+  const hint = !view.jevVia ? ' Add an OpenRouter or TypeSafe key in Setup for Jev.' : '';
+  return `Order: ${chain}.${hint}`;
 }
 
 /**
  * What Vigil uses this app or key for, given where AI runs. Mirrors the
  * routing in @vigil/ai: explanations go down the list in order; labels go to
- * Claude Haiku (with an Anthropic API key), then Jev, then the small local
- * model (or, cloud only, the other apps above).
+ * Jev first (System One), then Claude Haiku (uncertain events & fallback),
+ * then the small local model (or, cloud only, the other apps above).
  */
 function usedFor(p: AiProviderView, view: AiView): string {
   const labels = view.prefs.labelling;
   const haiku = haikuLabels(view);
-  const before = haiku ? (view.jevVia ? 'Claude Haiku and Jev' : 'Claude Haiku') : 'Jev';
+  const jevActive = !!(view.jevVia && view.prefs.jev && view.mode !== 'local');
+  const before = jevActive
+    ? haiku
+      ? 'Jev and Claude Haiku'
+      : 'Jev'
+    : haiku
+      ? 'Claude Haiku'
+      : undefined;
   if (p.provider === 'jev')
-    return haiku
-      ? 'Used for: labelling events when Claude Haiku can’t. It never explains alerts.'
-      : 'Used for: labelling events only. It never explains alerts.';
+    return 'Used for: fast calibrated event screening, rule-gap pre-ranking, and noise checks. Never explains alerts.';
   if (p.provider === 'ollama') {
     if (view.mode === 'cloud') return 'Not used while Vigil runs AI in the cloud only.';
     const explain =
       view.mode === 'local' ? 'explaining alerts' : 'explaining alerts when nothing above is ready';
     if (!labels) return `Used for: ${explain}.`;
-    return view.mode !== 'local' && (view.jevVia || haiku)
+    return before
       ? `Used for: ${explain}, and labelling events when ${before} can’t.`
       : `Used for: ${explain}, and labelling events.`;
   }
@@ -313,42 +387,16 @@ function usedFor(p: AiProviderView, view: AiView): string {
         ? 'Used for: explaining an alert when you ask, with your Claude plan.'
         : 'Not used yet: add an Anthropic API key in Setup, or turn on your Claude plan below.';
     return haiku
-      ? 'Used for: explaining alerts, and labelling events with Claude Haiku.'
-      : 'Used for: explaining alerts.';
+      ? jevActive
+        ? 'Used for: explaining alerts, rule reviews, and double-checking events Jev is unsure about (Claude Haiku).'
+        : 'Used for: explaining alerts, rule reviews, and labelling events with Claude Haiku.'
+      : 'Used for: explaining alerts and rule reviews.';
   }
-  return view.mode === 'cloud' && labels && (view.jevVia || haiku)
+  return view.mode === 'cloud' && labels && before
     ? `Used for: explaining alerts, and labelling events when ${before} can’t.`
     : view.mode === 'cloud' && labels
       ? 'Used for: explaining alerts and labelling events.'
       : 'Used for: explaining alerts.';
-}
-
-function labellingText(view: AiView): string {
-  if (view.mode === 'local')
-    return `A model on this ${computer} labels unusual programs and connections in Activity.`;
-  const fallback =
-    view.mode === 'cloud'
-      ? view.jevVia
-        ? 'Jev, then the other apps above, take over'
-        : 'The other apps above take over'
-      : view.jevVia
-        ? `Jev, then the model on this ${computer}, take over`
-        : `The model on this ${computer} takes over`;
-  if (haikuLabels(view))
-    return `Claude Haiku labels unusual programs and connections in Activity, using your Anthropic API key. ${fallback} when it can’t.`;
-  const addHaiku =
-    view.prefs.claude && !view.anthropicKey
-      ? ' An Anthropic API key would let Claude Haiku label first.'
-      : '';
-  if (view.jevVia)
-    return `Jev labels unusual programs and connections in Activity. ${
-      view.mode === 'cloud'
-        ? 'The apps above take over'
-        : `The model on this ${computer} takes over`
-    } when it can’t.${addHaiku}`;
-  return view.mode === 'cloud'
-    ? `The apps above label unusual programs and connections in Activity, within their background share. An OpenRouter or TypeSafe key adds Jev.${addHaiku}`
-    : `A model on this ${computer} labels unusual programs and connections in Activity. An OpenRouter or TypeSafe key adds Jev.${addHaiku}`;
 }
 
 function describe(p: AiProviderView, view: AiView): string {

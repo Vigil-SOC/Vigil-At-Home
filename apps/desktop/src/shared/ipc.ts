@@ -142,6 +142,10 @@ export const EventQuery = z.object({
   group: EventGroup.optional(),
   /** Only events that matched a rule. */
   matchedOnly: z.boolean().optional(),
+  /** Only events an AI labeller flagged as unusual or suspicious. */
+  flaggedOnly: z.boolean().optional(),
+  /** Only events labelled by Jev (any verdict, including benign). */
+  jevOnly: z.boolean().optional(),
   /** Case-insensitive text anywhere in the event. */
   text: z.string().max(200).optional(),
   /** Page backwards from this timestamp. */
@@ -419,6 +423,19 @@ export interface StatusView {
   stuckJobs: string[];
   /** Why the AI can't work because of its switches, for one quiet line on Home. */
   aiOff?: string;
+  /** Pending rule suggestions waiting for the user on Rules. */
+  pendingSuggestions?: number;
+  /** Quiet real-telemetry pulse of Jev activity today, for Home. */
+  jev?: {
+    active: boolean;
+    eventsToday: number;
+    flaggedToday: number;
+    medianMs?: number;
+    costTodayUsd: number;
+    lastAt?: number;
+    failedToday: number;
+    lastError?: string;
+  };
 }
 
 export interface HelperInstallResult {
@@ -588,6 +605,22 @@ export interface RuleSuggestionView {
   replay?: ReplayPreview;
   tuning?: { hitsBefore: number; hitsAfter: number; removed: number };
   impact?: ImpactPreview;
+  /** Deterministic overlap between replay hits and stored Jev labels. */
+  jev?: {
+    checked: number;
+    flagged: number;
+    suspicious: number;
+    avgSuspiciousProb?: number;
+    ratedBenign: number;
+    avgBenignProb?: number;
+  };
+  /** Advisory Jev second opinion on this proposal's specificity. */
+  jevReview?: {
+    verdict: 'targeted' | 'broad' | 'unclear';
+    probability: number;
+    confidence: number;
+    durationMs?: number;
+  };
   warnings: string[];
 }
 
@@ -604,11 +637,26 @@ export interface RuleSuggestionsView {
   review: {
     /** A cloud AI is set up to run reviews. */
     available: boolean;
+    /** True while a rule review is currently running. */
+    running?: boolean;
     lastRunAt?: number;
     lastOkAt?: number;
     lastError?: string;
     lastSummary?: string;
+    lastQueued?: number;
+    lastRefused?: number;
     nextDueAt?: number;
+    /** Jev-flagged unmatched events in the last 7 days, shown when no LLM reviewer is set up. */
+    jevLeadsWeek?: number;
+  };
+  /** Set on reviewRulesNow() replies: the actual ReviewOutcome so the UI never guesses. */
+  outcome?: {
+    ran: boolean;
+    ok?: boolean;
+    reason?: string;
+    queued?: number;
+    refused?: number;
+    error?: string;
   };
 }
 
@@ -639,6 +687,24 @@ export const EventLabel = z.object({
   reason: z.string().max(300),
   by: z.enum(['model', 'jev']),
   at: z.number().int(),
+  /** Calibrated tier: Jev (System One), cloud LLM (Haiku), or local Ollama hint. */
+  tier: z.enum(['jev', 'cloud', 'local']).optional(),
+  /** Calibrated class probabilities when Jev answered. */
+  probabilities: z
+    .object({
+      benign: z.number().min(0).max(1),
+      unusual: z.number().min(0).max(1),
+      suspicious: z.number().min(0).max(1),
+    })
+    .optional(),
+  /** Calibrated confidence (0-1) when Jev answered. */
+  confidence: z.number().min(0).max(1).optional(),
+  /** Model id that produced this label, when reported. */
+  model: z.string().max(200).optional(),
+  /** Provider call latency in milliseconds, when measured. */
+  durationMs: z.number().nonnegative().optional(),
+  /** True when Jev was uncertain or skipped this event and a cloud LLM escalated it. */
+  escalated: z.boolean().optional(),
 });
 export type EventLabel = z.infer<typeof EventLabel>;
 

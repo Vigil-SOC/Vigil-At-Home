@@ -42,7 +42,10 @@ export function parseActivityParam(param: string | undefined): {
   agent?: string;
   session?: string;
   rule?: string;
+  view?: 'flagged' | 'jev';
 } {
+  if (param === 'flagged') return { view: 'flagged' };
+  if (param === 'jev') return { view: 'jev' };
   if (param?.startsWith('rule-')) {
     const id = param.slice('rule-'.length);
     return RULE.test(id) ? { rule: id } : {};

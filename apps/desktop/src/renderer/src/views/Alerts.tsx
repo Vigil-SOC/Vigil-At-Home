@@ -59,7 +59,8 @@ export function AlertsView({
   const [counts] = useLive(() => vigil.alertCounts());
   const total = counts?.[tab];
   const list = (tab === 'open' ? open : resolved) ?? [];
-  const current = shownAlert(selected, list);
+  const other = (tab === 'open' ? resolved : open) ?? [];
+  const current = shownAlert(selected, list, other);
 
   // An alert opened by link (from History, Home or a popup) brings up the tab
   // it is in. Only when the link changes: deciding an alert moves it out of
@@ -209,11 +210,30 @@ function AlertRow({
   );
 }
 
+const VERDICT_LABEL: Record<string, string> = {
+  expected: 'as you',
+  benign: 'as fine',
+  malicious: 'as a threat',
+};
+
 function AlertDetailView({ id, go }: { id: string; go: (r: string) => void }) {
   const [detail] = useLive(() => vigil.getAlertDetail(id), id);
   const toast = useToast();
   const links = useAgentLinks(go);
-  if (!detail) return null;
+  if (detail === undefined) return null;
+  if (detail === null) {
+    return (
+      <Card>
+        <div className="empty">
+          <span className="t-h3">This alert is no longer available</span>
+          <span className="t-small">It may have been removed or come from an older link.</span>
+          <Button size="sm" kind="ghost" onClick={() => go('alerts')}>
+            Back to alerts
+          </Button>
+        </div>
+      </Card>
+    );
+  }
   const { alert, events, actions, proposals, rule } = detail;
   const pending = proposals.filter((p) => p.status === 'pending');
   const contained = alert.containment === 'active';
@@ -275,7 +295,10 @@ function AlertDetailView({ id, go }: { id: string; go: (r: string) => void }) {
         ) : (
           <div className="row">
             <span className="t-small">
-              You marked this {alert.decision?.verdict}
+              You marked this{' '}
+              {alert.decision
+                ? (VERDICT_LABEL[alert.decision.verdict] ?? alert.decision.verdict)
+                : 'resolved'}
               {alert.decision ? ` ${timeAgo(alert.decision.at)}` : ''}.
             </span>
             <Button
@@ -647,7 +670,7 @@ function ExplainButton({ alertId, again = false }: { alertId: string; again?: bo
   const [plan] = useLive(async () => (await vigil.getAiPrefs()).claudePlan);
   const [busy, setBusy] = useState(false);
   const toast = useToast();
-  const label = plan ? 'Explain with my Claude plan' : again ? 'Ask again' : 'Explain';
+  const label = again ? 'Ask again' : plan ? 'Explain with my Claude plan' : 'Explain';
   return (
     <Button
       size="sm"

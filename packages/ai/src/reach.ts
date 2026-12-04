@@ -108,10 +108,11 @@ export function canRun(
 /** Every provider that may serve this purpose, in the order Vigil tries them. */
 export function candidatesFor(settings: AiSettings, purpose: AiPurpose): ProviderId[] {
   if (purpose === 'explain') return [...settings.order];
-  // The event classifier: Claude Haiku first, then Jev, then the cloud
-  // runner (cloud mode) or the small model on this Mac.
+  // The event classifier: Jev (System One) first, then Claude Haiku (also used
+  // to escalate uncertain Jev events), then the cloud runner (cloud mode) or
+  // the small model on this Mac.
   const rest = settings.mode === 'cloud' ? settings.order : ['ollama' as const];
-  return [...new Set<ProviderId>(['claude', 'jev', ...rest])];
+  return [...new Set<ProviderId>(['jev', 'claude', ...rest])];
 }
 
 /** The most useful reason to show: a missing key, then the mode, then a switch. */

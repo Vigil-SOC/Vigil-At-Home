@@ -127,6 +127,9 @@ export {
   aiMayNotChange,
   isIndicatorRule,
   type ProposalSubject,
+  type ProposalJevCoverage,
+  type ProposalJevReview,
+  type StoredEventLabel,
   type Proposal,
   type ProposalStatus,
   type ProposalStore,
@@ -138,6 +141,7 @@ export {
   redactPath,
   redactCommandLine,
   type FlaggedEvent,
+  type JevCandidateScore,
   type TelemetrySummary,
 } from './proposals/telemetry.js';
 export {
@@ -156,8 +160,10 @@ export {
   runRuleReview,
   type AnalyzeRunner,
   type DetectionToolContext,
+  type JevRuleTriage,
   type ReadToolLike,
   type ReviewSubmission,
+  type RuleMatchSample,
 } from './proposals/tools.js';
 export { RULE_REVIEW_PROMPT } from './proposals/prompt.js';
 export { mergeRules } from './merge.js';
