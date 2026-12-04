@@ -77,7 +77,7 @@ export function ActivityView({
 }) {
   const [tab, setTab] = useState<Tab>('sees');
   const filter = parseActivityParam(selected);
-  const filtered = !!(filter.agent || filter.session || filter.rule);
+  const filtered = !!(filter.agent || filter.session || filter.rule || filter.view);
   const links = useAgentLinks(go);
   // A link to an agent's activity always lands on the feed.
   useEffect(() => {
@@ -134,15 +134,17 @@ const SEARCH_WINDOW_MS = 24 * 60 * 60 * 1000;
 const STATS_TTL_MS = 5_000;
 const PROGRAMS_TTL_MS = 60_000;
 
+type FeedScope = 'all' | 'matched' | 'flagged' | 'jev';
+
 function EventFeed({
   filter,
   links,
 }: {
-  filter: { agent?: string; session?: string; rule?: string };
+  filter: { agent?: string; session?: string; rule?: string; view?: 'flagged' | 'jev' };
   links: AgentLinks;
 }) {
   const [group, setGroup] = useState<EventGroup | 'all'>('all');
-  const [matchedOnly, setMatchedOnly] = useState(false);
+  const [scope, setScope] = useState<FeedScope>(filter.view ?? 'all');
   const [text, setText] = useState('');
   const [paused, setPaused] = useState(false);
   const [rows, setRows] = useState<EventView[]>();
@@ -155,9 +157,20 @@ function EventFeed({
   const [open, setOpen] = useState<string>();
   const [stats, reloadStats] = useLive(() => vigil.eventStats());
 
+  // Sync deep-link filter (`activity/flagged` or `activity/jev`) into the scope selector,
+  // and clear back to `all` when navigating away from a deep link to plain `activity`.
+  const prevView = useRef(filter.view);
+  useEffect(() => {
+    if (filter.view) setScope(filter.view);
+    else if (prevView.current) setScope('all');
+    prevView.current = filter.view;
+  }, [filter.view]);
+
   const query = {
     ...(group !== 'all' ? { group } : {}),
-    ...(matchedOnly ? { matchedOnly } : {}),
+    ...(scope === 'matched' ? { matchedOnly: true } : {}),
+    ...(scope === 'flagged' ? { flaggedOnly: true } : {}),
+    ...(scope === 'jev' ? { jevOnly: true } : {}),
     ...(text.trim() ? { text: text.trim() } : {}),
     ...(filter.agent ? { agent: filter.agent } : {}),
     ...(filter.session ? { agentSession: filter.session } : {}),
@@ -272,12 +285,14 @@ function EventFeed({
         <Segmented label="Kind of event" value={group} options={GROUPS} onChange={setGroup} />
         <Segmented
           label="Which events"
-          value={matchedOnly ? 'matched' : 'all'}
+          value={scope}
           options={[
             { value: 'all', label: 'Everything' },
             { value: 'matched', label: 'Rule matches' },
+            { value: 'flagged', label: 'Flagged by AI' },
+            { value: 'jev', label: 'Screened by Jev' },
           ]}
-          onChange={(v) => setMatchedOnly(v === 'matched')}
+          onChange={setScope}
         />
         <label className="search grow">
           <Search size={14} />
@@ -344,6 +359,7 @@ function EventFeed({
             <EventRow
               key={v.event.id}
               view={v}
+              showBenignJev={scope === 'jev'}
               open={open === v.event.id}
               onToggle={() => setOpen(open === v.event.id ? undefined : v.event.id)}
               links={links}
@@ -412,16 +428,20 @@ const KIND_ICON: Record<EventKind, ReactNode> = {
 /** One line of the feed, opening into the event's fields. Also used for an agent session's events. */
 export function EventRow({
   view: { event: e, outcome, label },
+  showBenignJev = false,
   open,
   onToggle,
   links,
 }: {
   view: EventView;
+  /** When viewing the "Screened by Jev" filter, show benign Jev chips too. */
+  showBenignJev?: boolean;
   open: boolean;
   onToggle: () => void;
   links: AgentLinks;
 }) {
   const detail = eventDetail(e);
+  const showChip = label && (label.label !== 'benign' || (showBenignJev && label.by === 'jev'));
   return (
     <div className={`feed-row ${open ? 'open' : ''}`}>
       <button type="button" className="feed-line" onClick={onToggle} aria-expanded={open}>
@@ -431,26 +451,62 @@ export function EventRow({
           <span className="ellipsis">{describeEvent(e)}</span>
           {detail && <span className="t-small mono ellipsis">{detail}</span>}
         </span>
-        {label && label.label !== 'benign' && <LabelChip label={label} />}
+        {showChip && <LabelChip label={label} />}
         <OutcomeChip outcome={outcome} toolRequest={e.kind === 'agent.tool_request'} />
         {open ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
       </button>
-      {open && <EventFields event={e} outcome={outcome} links={links} />}
+      {open && <EventFields event={e} outcome={outcome} label={label} links={links} />}
     </div>
   );
 }
 
 /** A model's hint on an event no rule matched. Hints never act on anything. */
 function LabelChip({ label }: { label: EventLabel }) {
-  const who = label.by === 'jev' ? 'Jev' : 'AI';
+  const p = label.probabilities;
+  if (label.by === 'jev') {
+    const pct = p ? Math.round(p[label.label] * 100) : undefined;
+    const tone =
+      label.label === 'suspicious' ? 'fair' : label.label === 'unusual' ? 'ai' : undefined;
+    const text =
+      label.label === 'benign'
+        ? pct !== undefined
+          ? `Jev · ${pct}% benign`
+          : 'Jev · benign'
+        : pct !== undefined
+          ? `Jev · ${pct}% ${label.label}`
+          : `Jev: ${label.label}`;
+    return (
+      <Chip
+        tone={tone}
+        title={`${label.reason}${label.durationMs !== undefined ? ` (${label.durationMs} ms)` : ''}\nAdvisory only: no rule matched and nothing was blocked.`}
+      >
+        {text}
+      </Chip>
+    );
+  }
+  const isLocal = label.tier ? label.tier === 'local' : label.score === 0;
+  const prefix = isLocal ? 'Local hint' : label.escalated ? 'Cloud (escalated)' : 'Cloud AI';
+  const tone = label.label === 'suspicious' ? 'fair' : label.label === 'unusual' ? 'ai' : undefined;
+  const word =
+    label.label === 'suspicious'
+      ? 'looks suspicious'
+      : label.label === 'unusual'
+        ? 'unusual'
+        : 'benign';
   return (
     <Chip
-      tone={label.label === 'suspicious' ? 'fair' : 'ai'}
-      title={`${label.reason}\nA hint only: nothing was blocked or allowed because of it.`}
+      tone={tone}
+      title={`${label.reason}\nAdvisory only: nothing was blocked or allowed because of it.`}
     >
-      {who}: {label.label === 'suspicious' ? 'looks suspicious' : 'unusual'}
+      {prefix}: {word}
     </Chip>
   );
+}
+
+function confidenceWord(c: number): string {
+  if (c >= 0.75) return 'high confidence';
+  if (c >= 0.5) return 'moderate confidence';
+  return 'low confidence';
 }
 
 /** What the top match did. A tool request is asked about or stopped before it runs. */
@@ -536,10 +592,12 @@ function depthText(t: AgentTag): string {
 function EventFields({
   event: e,
   outcome,
+  label,
   links,
 }: {
   event: SensorEvent;
   outcome: EventOutcome | null;
+  label?: EventLabel | undefined;
   links: AgentLinks;
 }) {
   const fields: [string, ReactNode][] = [
@@ -625,6 +683,49 @@ function EventFields({
       'Not checked by any rule'
     ),
   ]);
+  if (label) {
+    const p = label.probabilities;
+    const isLocal = label.tier ? label.tier === 'local' : label.by !== 'jev' && label.score === 0;
+    const source =
+      label.by === 'jev'
+        ? `Jev${label.model ? ` (${label.model})` : ''}`
+        : isLocal
+          ? `Local model hint${label.model ? ` (${label.model})` : ''}`
+          : label.escalated
+            ? `Cloud LLM (escalated from uncertain Jev read)${label.model ? ` · ${label.model}` : ''}`
+            : `Cloud AI${label.model ? ` (${label.model})` : ''}`;
+    const timing =
+      label.durationMs !== undefined
+        ? label.durationMs < 1000
+          ? `${label.durationMs} ms`
+          : `${(label.durationMs / 1000).toFixed(1)} s`
+        : undefined;
+    fields.push([
+      label.by === 'jev' ? 'Jev assessment' : 'AI label',
+      <div key="ai-label" className="col" style={{ gap: 4 }}>
+        <span>
+          <strong>{label.label}</strong>
+          {' · '}
+          {source}
+          {label.confidence !== undefined
+            ? ` · ${confidenceWord(label.confidence)} (${label.confidence.toFixed(2)})`
+            : ''}
+          {timing ? ` · ${timing}` : ''}
+        </span>
+        {p && (
+          <span className="t-small mono">
+            {label.escalated ? 'Jev initial read: ' : ''}
+            Benign {Math.round(p.benign * 100)}% · Unusual {Math.round(p.unusual * 100)}% ·
+            Suspicious {Math.round(p.suspicious * 100)}%
+          </span>
+        )}
+        {label.reason && (!p || label.escalated) && <span className="t-small">{label.reason}</span>}
+        <span className="t-small muted">
+          Advisory only: no rule matched and nothing was blocked.
+        </span>
+      </div>,
+    ]);
+  }
   return (
     <dl className="feed-fields">
       {fields.map(([k, v]) => (

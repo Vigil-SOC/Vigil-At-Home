@@ -14,10 +14,11 @@ describe('tabFor', () => {
 });
 
 describe('shownAlert', () => {
-  it('shows the selected alert only while it is in the list on screen', () => {
-    expect(shownAlert('b', [a('a'), a('b')])).toBe('b');
-    expect(shownAlert('gone', [a('a'), a('b')])).toBe('a');
-    expect(shownAlert(undefined, [a('a')])).toBe('a');
-    expect(shownAlert('b', [])).toBeUndefined();
+  it('keeps an explicit older link instead of substituting an unrelated alert, and advances when moved to the other tab', () => {
+    expect(shownAlert('b', [a('a'), a('b')], [])).toBe('b');
+    expect(shownAlert('moved', [a('a'), a('b')], [a('moved')])).toBe('a');
+    expect(shownAlert('older-beyond-200', [a('a'), a('b')], [])).toBe('older-beyond-200');
+    expect(shownAlert(undefined, [a('a')], [])).toBe('a');
+    expect(shownAlert(undefined, [], [])).toBeUndefined();
   });
 });

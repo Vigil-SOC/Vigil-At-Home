@@ -4,6 +4,13 @@ import type { EventHistory } from '../state/stores.js';
 import type { DetectionEvent, DetectionEventKind } from '../types.js';
 import type { RulePipeline } from './pipeline.js';
 
+/** Calibrated Jev pre-triage risk score attached to a gap candidate. */
+export interface JevCandidateScore {
+  label: 'benign' | 'unusual' | 'suspicious';
+  pSuspicious: number;
+  confidence: number;
+}
+
 /**
  * A compact, redacted digest of recent activity for rule-proposal runs.
  * The AI never sees raw events: only aggregates, program paths with the home
@@ -25,15 +32,26 @@ export interface TelemetrySummary {
     signing: string;
     launches: number;
     fromInternet: boolean;
+    jevRisk?: JevCandidateScore;
   }>;
-  newLoginItems: Array<{ item: string; program: string }>;
+  newLoginItems: Array<{ item: string; program: string; jevRisk?: JevCandidateScore }>;
   /**
    * Built-in tools attackers lean on (osascript, security, curl, shells,
    * interpreters) run with a command line seen only once or twice in the
    * window. Gaps show up here even when no classifier labelled anything.
    */
-  rareToolCommands: Array<{ program: string; example: string; count: number }>;
-  listeners: Array<{ program: string; port?: number; address?: string }>;
+  rareToolCommands: Array<{
+    program: string;
+    example: string;
+    count: number;
+    jevRisk?: JevCandidateScore;
+  }>;
+  listeners: Array<{
+    program: string;
+    port?: number;
+    address?: string;
+    jevRisk?: JevCandidateScore;
+  }>;
   newExtensions: Array<{ browser: string; id: string; name?: string; permissions: string[] }>;
   rules: Array<{
     id: string;
@@ -42,18 +60,42 @@ export interface TelemetrySummary {
     fired: number;
     markedSafe: number;
     confirmed: number;
+    /** Proactive Jev noise check on recent matches of alert/shadow rules. */
+    jevNoise?: { sampled: number; ratedBenign: number; avgBenignProb: number };
   }>;
   /**
-   * Activity no rule matched but the event classifier (a small local model or
-   * Jev) labelled unusual or suspicious. These are the gaps worth a rule.
+   * Activity no rule matched that a scored classifier (Jev or cloud LLM)
+   * labelled unusual or suspicious. Sorted by calibrated risk, then count.
+   * Uncalibrated local-model score-0 hints are kept separately in `weakHints`.
    */
   flaggedByClassifier: Array<{
     what: string;
     kind: string;
     label: 'unusual' | 'suspicious';
     count: number;
+    /** Which classifier tier produced the strongest signal on this lead. */
+    by?: 'jev' | 'cloud' | 'local' | 'model';
+    /** Highest calibrated risk score (0-1) seen in this group. */
+    maxScore?: number;
+    /** Highest Jev P(suspicious) seen in this group, when Jev labelled it. */
+    pSuspicious?: number;
+    /** Average Jev confidence (0-1) across Jev-labelled events in this group. */
+    avgConfidence?: number;
     reason?: string;
     /** One redacted command line, so a proposed rule can name the exact arguments. */
+    example?: string;
+    /** Up to two distinct redacted command lines when the same program ran varied args. */
+    examples?: string[];
+  }>;
+  /**
+   * Uncalibrated local-model hints (score 0). Kept separate so weak local
+   * guesses never crowd out calibrated Jev leads.
+   */
+  weakHints?: Array<{
+    what: string;
+    kind: string;
+    label: 'unusual' | 'suspicious';
+    count: number;
     example?: string;
   }>;
   recentProposals: Array<{
@@ -72,6 +114,14 @@ export interface FlaggedEvent {
   /** Program path, host or item the label is about. Redacted here. */
   subject: string;
   label: 'unusual' | 'suspicious';
+  /** Which classifier tier labelled it ('jev', 'cloud', 'local', or legacy 'model'). */
+  by?: 'jev' | 'cloud' | 'local' | 'model';
+  /** Calibrated risk score (0-1). Local-model hints carry score 0. */
+  score?: number;
+  /** Jev calibrated P(suspicious) when available. */
+  pSuspicious?: number;
+  /** Jev calibrated confidence (0-1) when available. */
+  confidence?: number;
   reason?: string;
   /** The program's command line, when there is one. Redacted here. */
   commandLine?: string;
@@ -240,27 +290,102 @@ export function summarizeTelemetry(opts: {
     };
   });
 
-  const flagged = new Map<string, TelemetrySummary['flaggedByClassifier'][number]>();
+  interface FlagAcc {
+    entry: TelemetrySummary['flaggedByClassifier'][number];
+    confSum: number;
+    confCount: number;
+    examples: Set<string>;
+  }
+  const flagged = new Map<string, FlagAcc>();
+  const weak = new Map<string, NonNullable<TelemetrySummary['weakHints']>[number]>();
   for (const f of opts.flagged ?? []) {
     const what = redactPath(f.subject).slice(0, 200);
+    const isWeakLocal = f.by === 'local' || (f.by === 'model' && f.score === 0);
+    const cmd = f.commandLine ? redactCommandLine(f.commandLine) : undefined;
+    if (isWeakLocal) {
+      const key = `${f.kind}|${what}|${f.label}`;
+      const cur = weak.get(key);
+      if (cur) cur.count++;
+      else {
+        const w: NonNullable<TelemetrySummary['weakHints']>[number] = {
+          what,
+          kind: f.kind,
+          label: f.label,
+          count: 1,
+        };
+        if (cmd) w.example = cmd;
+        weak.set(key, w);
+      }
+      continue;
+    }
     const key = `${f.kind}|${what}|${f.label}`;
     const cur = flagged.get(key);
-    if (cur) cur.count++;
-    else {
+    if (cur) {
+      cur.entry.count++;
+      if (
+        f.score !== undefined &&
+        (cur.entry.maxScore === undefined || f.score > cur.entry.maxScore)
+      ) {
+        cur.entry.maxScore = Number(f.score.toFixed(3));
+        if (f.by) cur.entry.by = f.by;
+      } else if (f.by === 'jev') {
+        cur.entry.by = 'jev';
+      }
+      if (
+        f.pSuspicious !== undefined &&
+        (cur.entry.pSuspicious === undefined || f.pSuspicious > cur.entry.pSuspicious)
+      ) {
+        cur.entry.pSuspicious = Number(f.pSuspicious.toFixed(3));
+      }
+      if (f.confidence !== undefined) {
+        cur.confSum += f.confidence;
+        cur.confCount++;
+        cur.entry.avgConfidence = Number((cur.confSum / cur.confCount).toFixed(3));
+      }
+      if (cmd && cur.examples.size < 2 && !cur.examples.has(cmd)) {
+        cur.examples.add(cmd);
+        cur.entry.examples = [...cur.examples];
+      }
+    } else {
       const entry: TelemetrySummary['flaggedByClassifier'][number] = {
         what,
         kind: f.kind,
         label: f.label,
         count: 1,
       };
+      if (f.by) entry.by = f.by;
+      if (f.score !== undefined) entry.maxScore = Number(f.score.toFixed(3));
+      if (f.pSuspicious !== undefined) entry.pSuspicious = Number(f.pSuspicious.toFixed(3));
+      if (f.confidence !== undefined) entry.avgConfidence = Number(f.confidence.toFixed(3));
       if (f.reason) entry.reason = replaceEmails(f.reason).slice(0, 200);
-      if (f.commandLine) entry.example = redactCommandLine(f.commandLine);
-      flagged.set(key, entry);
+      const examples = new Set<string>();
+      if (cmd) {
+        entry.example = cmd;
+        examples.add(cmd);
+      }
+      flagged.set(key, {
+        entry,
+        confSum: f.confidence ?? 0,
+        confCount: f.confidence !== undefined ? 1 : 0,
+        examples,
+      });
     }
   }
   const flaggedByClassifier = [...flagged.values()]
-    .sort((a, b) => (a.label === b.label ? b.count - a.count : a.label === 'suspicious' ? -1 : 1))
+    .map((x) => x.entry)
+    .sort((a, b) => {
+      const sa = a.maxScore ?? (a.label === 'suspicious' ? 0.5 : 0.2);
+      const sb = b.maxScore ?? (b.label === 'suspicious' ? 0.5 : 0.2);
+      if (sb !== sa) return sb - sa;
+      if ((b.by === 'jev' ? 1 : 0) !== (a.by === 'jev' ? 1 : 0))
+        return (b.by === 'jev' ? 1 : 0) - (a.by === 'jev' ? 1 : 0);
+      if (a.label !== b.label) return a.label === 'suspicious' ? -1 : 1;
+      return b.count - a.count;
+    })
     .slice(0, 25);
+  const weakHints = [...weak.values()]
+    .sort((a, b) => (a.label === b.label ? b.count - a.count : a.label === 'suspicious' ? -1 : 1))
+    .slice(0, 10);
 
   const recentProposals = (opts.pipeline?.list() ?? []).slice(0, 10).map((p) => {
     const r: TelemetrySummary['recentProposals'][number] = {
@@ -301,6 +426,7 @@ export function summarizeTelemetry(opts: {
     newExtensions: [...exts.values()].slice(0, 20),
     rules,
     flaggedByClassifier,
+    ...(weakHints.length > 0 ? { weakHints } : {}),
     recentProposals,
     lists: opts.engine.stores.lists
       .names()

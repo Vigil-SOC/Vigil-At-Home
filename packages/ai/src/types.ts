@@ -236,4 +236,8 @@ export interface PromptLogEntry {
    * Claude on an Anthropic key), so its cost counts toward the monthly cap.
    */
   readonly billed?: boolean;
+  /** Wall-clock latency of this provider attempt in milliseconds. */
+  readonly durationMs?: number;
+  /** Items evaluated in one batched call (e.g. events in a classify batch). */
+  readonly itemCount?: number;
 }

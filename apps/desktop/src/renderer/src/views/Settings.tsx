@@ -19,8 +19,7 @@ export function SettingsView({ go }: { go: (r: string) => void }) {
   const [settings, reload] = useLive(() => vigil.getSettings());
   const [status] = useLive(() => vigil.getStatus());
   const toast = useToast();
-  // Home's "Open AI settings" lands inside Advanced, so it has to start open.
-  const [advancedOpen, setAdvancedOpen] = useState(location.hash === '#settings/ai');
+  const [advancedOpen, setAdvancedOpen] = useState(false);
   // The theme can change from another window too.
   useEffect(() => vigil.on('theme', reload), [reload]);
   if (!settings) return null;
@@ -76,6 +75,9 @@ export function SettingsView({ go }: { go: (r: string) => void }) {
       )}
       <SetupPanel />
       <Card>
+        <AiSection />
+      </Card>
+      <Card>
         <SectionHead
           title="About"
           right={
@@ -117,13 +119,13 @@ export function SettingsView({ go }: { go: (r: string) => void }) {
       >
         <summary className="t-h2">Advanced</summary>
         <span className="t-small">
-          The detail behind what Vigil does: every alert, the rules, raw activity, AI providers,
-          threat feeds and spending. Nothing here is needed day to day.
+          The detail behind what Vigil does: watched agents, the Pack, raw activity, threat feeds,
+          spending and what’s in force. Nothing here is needed day to day.
         </span>
         <Card>
           <SectionHead
             title="Advanced pages"
-            sub="Alerts, Rules, Agents, Pack, Activity, Usage and In force. Also under Advanced in the sidebar."
+            sub="Agents, Pack, Activity, Usage and In force. Also under Advanced in the sidebar."
           />
           <div className="row" style={{ flexWrap: 'wrap' }}>
             {ADVANCED_NAV.map((n) => (
@@ -132,9 +134,6 @@ export function SettingsView({ go }: { go: (r: string) => void }) {
               </Button>
             ))}
           </div>
-        </Card>
-        <Card>
-          <AiSection />
         </Card>
         <Card>
           <ThreatFeedsSection />

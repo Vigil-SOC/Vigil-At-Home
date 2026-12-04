@@ -418,7 +418,7 @@ describe('event labelling with a small local model', () => {
       exec('evt-b', '/Applications/Safari.app/Contents/MacOS/Safari'),
       exec('evt-c', '/usr/bin/true'),
     ]);
-    expect(result).toEqual({
+    expect(result).toMatchObject({
       ok: true,
       labels: [
         {
@@ -428,8 +428,9 @@ describe('event labelling with a small local model', () => {
           score: 0,
           reason: 'Local model hint: suspicious',
           by: 'model',
+          tier: 'local',
         },
-        { eventId: 'evt-b', label: 'benign', score: 0, reason: '', by: 'model' },
+        { eventId: 'evt-b', label: 'benign', score: 0, reason: '', by: 'model', tier: 'local' },
       ],
       deferred: ['evt-c'],
     });
@@ -915,6 +916,142 @@ describe('Jev as the event labeller', () => {
     }
   });
 
+  it('rejects malformed Jev probabilities instead of clamping them into certainty', async () => {
+    const { f } = jevFetch({
+      model: 'jev-1.13.0',
+      answers: {
+        e1: {
+          type: 'choice',
+          choice: 'suspicious',
+          probabilities: { benign: 0.05, unusual: 0.1, suspicious: 0.85 },
+          confidence: 0.9,
+        },
+        // Out-of-range probability and missing confidence should be dropped, not clamped.
+        e2: {
+          type: 'choice',
+          choice: 'benign',
+          probabilities: { benign: 1.5, unusual: -0.2, suspicious: 0 },
+          confidence: 0.8,
+        },
+        e3: {
+          type: 'choice',
+          choice: 'benign',
+          probabilities: { benign: 0.9 },
+          confidence: 0.9,
+        },
+      },
+      usage: { input_tokens: 100 },
+    });
+    const jev = createJevClient({
+      getApiKey: async () => 'k',
+      log: { record: () => {} },
+      fetch: f,
+    });
+    const res = await jev.label([
+      { id: 'a', line: 'x' },
+      { id: 'b', line: 'y' },
+      { id: 'c', line: 'z' },
+    ]);
+    expect(res.ok).toBe(true);
+    if (res.ok) {
+      expect(res.answers.map((a) => a.id)).toEqual(['a']);
+      expect(res.model).toBe('jev-1.13.0');
+      expect(typeof res.durationMs).toBe('number');
+    }
+  });
+
+  it('runs Jev first, escalates only uncertain or skipped events to Haiku, and ignores local CPU load', async () => {
+    const { f } = jevFetch({
+      model: 'jev-1.13.0',
+      answers: {
+        // High-confidence benign: stays on Jev, never escalated.
+        e1: {
+          type: 'choice',
+          choice: 'benign',
+          probabilities: { benign: 0.95, unusual: 0.04, suspicious: 0.01 },
+          confidence: 0.91,
+        },
+        // Low-confidence / mid-band suspicious: escalated to Haiku.
+        e2: {
+          type: 'choice',
+          choice: 'suspicious',
+          probabilities: { benign: 0.3, unusual: 0.25, suspicious: 0.45 },
+          confidence: 0.38,
+        },
+        // e3 omitted: skipped by Jev, escalated to Haiku.
+      },
+      usage: { input_tokens: 200 },
+    });
+    const haikuInputs: string[] = [];
+    const haiku: ProviderAdapter = {
+      id: 'claude',
+      probe: async () => ({ provider: 'claude', state: 'ready' }),
+      run: async (input) => {
+        haikuInputs.push(input.userPrompt);
+        return { kind: 'ok', json: { suspicious: ['e1'], unusual: ['e2'] }, audit: audit() };
+      },
+    };
+    const local = ready('ollama', { suspicious: [], unusual: [] });
+    const log: PromptLogEntry[] = [];
+    const classifier = createEventClassifier({
+      jev: createJevClient({
+        getApiKey: async () => 'k',
+        log: { record: (e) => log.push(e) },
+        fetch: f,
+      }),
+      escalate: createAiRunner({
+        settings: { ...defaultAiSettings('/tmp/v'), order: ['claude'] },
+        adapters: [haiku],
+        log: { record: (e) => log.push(e) },
+      }),
+      runner: createAiRunner({
+        settings: { ...defaultAiSettings('/tmp/v'), order: ['ollama'] },
+        adapters: [local],
+        log: { record: (e) => log.push(e) },
+      }),
+      busyReason: () => 'load',
+      maxCpuSecondsPerHour: 0,
+      maxEventsPerBatch: 5,
+      maxBatchesPerHour: 5,
+    });
+    const result = await classifier.classify([
+      exec('evt-1', '/usr/bin/true'),
+      exec('evt-2', '/tmp/ambiguous'),
+      exec('evt-3', '/tmp/missed'),
+    ]);
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      const byId = new Map(result.labels.map((l) => [l.eventId, l]));
+      expect(byId.get('evt-1')).toMatchObject({
+        label: 'benign',
+        by: 'jev',
+        tier: 'jev',
+        confidence: 0.91,
+        probabilities: { benign: 0.95, unusual: 0.04, suspicious: 0.01 },
+      });
+      expect(byId.get('evt-2')).toMatchObject({
+        label: 'suspicious',
+        by: 'model',
+        tier: 'cloud',
+        escalated: true,
+      });
+      expect(byId.get('evt-3')).toMatchObject({
+        label: 'unusual',
+        by: 'model',
+        tier: 'cloud',
+        escalated: true,
+      });
+    }
+    // Haiku only saw the 2 escalated events, not the confident benign event.
+    expect(haikuInputs).toHaveLength(1);
+    expect(haikuInputs[0]).not.toContain('/usr/bin/true');
+    expect(haikuInputs[0]).toContain('/tmp/ambiguous');
+    expect(haikuInputs[0]).toContain('/tmp/missed');
+    expect(local.runs).toBe(0);
+    expect(log[0]).toMatchObject({ provider: 'jev', itemCount: 3 });
+    expect(typeof log[0]!.durationMs).toBe('number');
+  });
+
   it('is never used in local mode', async () => {
     const hosts: string[] = [];
     vi.stubGlobal('fetch', async (url: string) => {
@@ -1056,5 +1193,116 @@ describe('Claude Haiku as the first event labeller (on an API key)', () => {
 
   it('is Claude Haiku 4.5', () => {
     expect(CLASSIFIER_CLAUDE_MODEL).toBe('claude-haiku-4-5-20251001');
+  });
+
+  it('never builds or calls Jev when pausedByVigil includes jev', async () => {
+    const hosts: string[] = [];
+    vi.stubGlobal('fetch', async (url: string) => {
+      hosts.push(new URL(url).host);
+      return new Response('{}', { status: 503 });
+    });
+    try {
+      const defaults = defaultAiSettings('/tmp/v');
+      const ai = createVigilAi({
+        settings: { ...defaults, pausedByVigil: ['jev'] },
+        log: { record: () => {} },
+        pins: memoryPinStore(),
+        getJevApiKey: async () => 'ts-key',
+      });
+      expect(ai.jev).toBeUndefined();
+      await ai.classifier!.classify([exec('evt-paused', '/tmp/x')]);
+      expect(hosts).not.toContain('api.typesafe.ai');
+      expect(hosts).not.toContain('openrouter.ai');
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('does not burn hourly batch budget when held on local CPU load after Jev or Haiku cap hold', async () => {
+    const now = 0;
+    let load: 'load' | undefined = 'load';
+    const jevLabel = vi.fn();
+    const haikuAdapter = ready('claude', { suspicious: [], unusual: [] });
+    const base = defaultAiSettings('/tmp/v');
+    const haiku = createAiRunner({
+      settings: {
+        ...base,
+        order: ['claude'],
+        claude: { ...base.claude, mode: 'apiKey' },
+        quota: { ...base.quota, apiKeyMonthlyCapUsd: 1 },
+      },
+      adapters: [haikuAdapter],
+      log: { record: () => {} },
+      spentThisMonthUsd: async () => 2,
+      now: () => now,
+    });
+    const local = ready('ollama', { suspicious: [], unusual: [] });
+    const classifier = createEventClassifier({
+      jev: { label: jevLabel },
+      jevAllowed: async () => false,
+      escalate: haiku,
+      runner: createAiRunner({
+        settings: { ...base, order: ['ollama'] },
+        adapters: [local],
+        log: { record: () => {} },
+        now: () => now,
+      }),
+      runnerIsLocal: true,
+      maxEventsPerBatch: 5,
+      maxBatchesPerHour: 2,
+      busyReason: () => load,
+      now: () => now,
+    });
+    // Repeated holds while Mac is under CPU load must not consume maxBatchesPerHour
+    // or send any cloud/local calls when the shared API-key monthly cap is reached.
+    for (let i = 0; i < 4; i++) {
+      expect(await classifier.classify([exec(`h${i}`, '/tmp/x')])).toMatchObject({
+        ok: false,
+        reason: 'busy',
+      });
+    }
+    expect(jevLabel).not.toHaveBeenCalled();
+    expect(haikuAdapter.runs).toBe(0);
+    expect(local.runs).toBe(0);
+    load = undefined;
+    expect((await classifier.classify([exec('ok1', '/tmp/x')])).ok).toBe(true);
+    expect((await classifier.classify([exec('ok2', '/tmp/x')])).ok).toBe(true);
+    expect(await classifier.classify([exec('over', '/tmp/x')])).toMatchObject({
+      ok: false,
+      reason: 'budget',
+    });
+
+    // Also verify Haiku-only (without Jev) cap refusal + local CPU load hold burns zero slots.
+    let haikuOnlyLoad: 'load' | undefined = 'load';
+    const local2 = ready('ollama', { suspicious: [], unusual: [] });
+    const haikuOnly = createEventClassifier({
+      escalate: haiku,
+      runner: createAiRunner({
+        settings: { ...base, order: ['ollama'] },
+        adapters: [local2],
+        log: { record: () => {} },
+        now: () => now,
+      }),
+      runnerIsLocal: true,
+      maxEventsPerBatch: 5,
+      maxBatchesPerHour: 2,
+      busyReason: () => haikuOnlyLoad,
+      now: () => now,
+    });
+    for (let i = 0; i < 4; i++) {
+      expect(await haikuOnly.classify([exec(`ho${i}`, '/tmp/x')])).toMatchObject({
+        ok: false,
+        reason: 'busy',
+      });
+    }
+    expect(haikuAdapter.runs).toBe(0);
+    expect(local2.runs).toBe(0);
+    haikuOnlyLoad = undefined;
+    expect((await haikuOnly.classify([exec('ho-ok1', '/tmp/x')])).ok).toBe(true);
+    expect((await haikuOnly.classify([exec('ho-ok2', '/tmp/x')])).ok).toBe(true);
+    expect(await haikuOnly.classify([exec('ho-over', '/tmp/x')])).toMatchObject({
+      ok: false,
+      reason: 'budget',
+    });
   });
 });

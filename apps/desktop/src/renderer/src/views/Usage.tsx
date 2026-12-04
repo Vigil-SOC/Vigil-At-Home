@@ -22,6 +22,7 @@ import {
   formatDateTime,
   formatDay,
   formatHour,
+  formatLatency,
   formatPercent,
   formatResetsIn,
   formatTokens,
@@ -59,7 +60,7 @@ interface Prefs {
 // and when it resets), so it is the first-visit default; the last pick sticks.
 const DEFAULT_PREFS: Prefs = { metric: 'limits', days: 30 };
 
-function readPrefs(): Prefs {
+function readPrefs(): { prefs: Prefs; saved: boolean } {
   try {
     const p = JSON.parse(localStorage.getItem(PREFS_KEY) ?? 'null') as Partial<Prefs> | null;
     if (
@@ -67,15 +68,17 @@ function readPrefs(): Prefs {
       METRICS.some((m) => m.value === p.metric) &&
       PERIODS.some((d) => d.value === String(p.days))
     )
-      return { metric: p.metric!, days: p.days! };
+      return { prefs: { metric: p.metric!, days: p.days! }, saved: true };
   } catch {
     // Fall through to the defaults.
   }
-  return DEFAULT_PREFS;
+  return { prefs: DEFAULT_PREFS, saved: false };
 }
 
 export function UsageView() {
-  const [prefs, setPrefs] = useState(readPrefs);
+  const [initial] = useState(readPrefs);
+  const [prefs, setPrefs] = useState(initial.prefs);
+  const [hasSavedPref, setHasSavedPref] = useState(initial.saved);
   const [breakdown, setBreakdown] = useState<Breakdown>('model');
   const [refreshing, setRefreshing] = useState(false);
   const { metric, days } = prefs;
@@ -88,6 +91,7 @@ export function UsageView() {
 
   const update = (next: Prefs) => {
     setPrefs(next);
+    setHasSavedPref(true);
     try {
       localStorage.setItem(PREFS_KEY, JSON.stringify(next));
     } catch {
@@ -102,6 +106,22 @@ export function UsageView() {
   useEffect(() => {
     if (showingLimits) void loadLimits(false).catch((err: unknown) => console.error(err));
   }, [showingLimits]);
+
+  // First visit with no subscription plan windows: land on Cost when runs exist
+  // (e.g. Jev, API keys, or Ollama) instead of an empty Limits view.
+  useEffect(() => {
+    if (
+      !hasSavedPref &&
+      showingLimits &&
+      limits &&
+      limits.plans.length === 0 &&
+      limits.keys.length === 0 &&
+      report &&
+      report.totals.runs > 0
+    ) {
+      setPrefs((p) => ({ ...p, metric: 'cost' }));
+    }
+  }, [hasSavedPref, showingLimits, limits, report]);
 
   const refresh = () => {
     if (refreshing) return;
@@ -254,6 +274,9 @@ function CostSection({
                   {metric === 'cost'
                     ? `${p.unpricedRuns === p.runs ? 'Unpriced' : `${formatPercent(shareOf)} of cost`} · ${formatTokens(p.totalTokens)} tokens`
                     : `${formatPercent(shareOf)} of tokens · ${p.unpricedRuns === p.runs ? 'unpriced' : formatUsd(p.costUsd)}`}
+                  {p.medianDurationMs !== undefined &&
+                    ` · median ${formatLatency(p.medianDurationMs)}`}
+                  {p.itemsProcessed ? ` · ${formatCount(p.itemsProcessed)} events` : ''}
                   {metric === 'cost' && estimateNote(p) && ` · ${estimateNote(p)}`}
                   {p.failed > 0 && (
                     <span
@@ -315,16 +338,18 @@ function CostSection({
         ) : (
           <table className="usage-table">
             <colgroup>
-              <col style={{ width: '40%' }} />
-              <col style={{ width: '20%' }} />
-              <col style={{ width: '20%' }} />
-              <col style={{ width: '20%' }} />
+              <col style={{ width: '34%' }} />
+              <col style={{ width: '16%' }} />
+              <col style={{ width: '14%' }} />
+              <col style={{ width: '18%' }} />
+              <col style={{ width: '18%' }} />
             </colgroup>
             <thead>
               <tr>
                 <th>{breakdown === 'model' ? 'Model' : 'Task'}</th>
                 <th>Cost</th>
                 <th>Share</th>
+                <th>Median speed</th>
                 <th>Tokens</th>
               </tr>
             </thead>
@@ -347,6 +372,7 @@ function CostSection({
                     priced: m.priced,
                     costUsd: m.costUsd,
                     costShare: m.costShare,
+                    medianDurationMs: m.medianDurationMs,
                     tokens: m.totalTokens,
                   }))
                 : report.purposes.map((p) => ({
@@ -355,6 +381,7 @@ function CostSection({
                     priced: p.unpricedRuns < p.runs,
                     costUsd: p.costUsd,
                     costShare: p.costShare,
+                    medianDurationMs: p.medianDurationMs,
                     tokens: p.totalTokens,
                   }))
               ).map((row) => (
@@ -364,10 +391,13 @@ function CostSection({
                     {row.priced ? formatUsd(row.costUsd) : <span className="muted">Unpriced</span>}
                   </td>
                   <td className="num muted">{row.priced ? formatPercent(row.costShare) : '—'}</td>
+                  <td className="num muted">
+                    {row.medianDurationMs !== undefined ? formatLatency(row.medianDurationMs) : '—'}
+                  </td>
                   <td className="num muted">{formatTokens(row.tokens)}</td>
                 </tr>
               ))}
-              {report.models.length === 0 && <EmptyRow span={4} />}
+              {report.models.length === 0 && <EmptyRow span={5} />}
             </tbody>
           </table>
         )}

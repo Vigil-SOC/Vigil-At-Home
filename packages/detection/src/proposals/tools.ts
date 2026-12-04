@@ -4,9 +4,56 @@ import { AI_EXCLUSION_DENY } from '../agents/fields.js';
 import { COMPUTED_FIELDS, KNOWN_FIELDS } from '../rules/fields.js';
 import type { EventHistory } from '../state/stores.js';
 import { DetectionRule, MATCH_OPS } from '../types.js';
-import { type RulePipeline, type SubmitResult } from './pipeline.js';
+import {
+  aiMayNotChange,
+  type ProposalJevReview,
+  type RulePipeline,
+  type SubmitResult,
+} from './pipeline.js';
 import { RULE_REVIEW_PROMPT } from './prompt.js';
-import { summarizeTelemetry, type FlaggedEvent } from './telemetry.js';
+import {
+  redactCommandLine,
+  redactPath,
+  summarizeTelemetry,
+  type FlaggedEvent,
+  type JevCandidateScore,
+  type TelemetrySummary,
+} from './telemetry.js';
+
+/**
+ * Optional System One (Jev) hooks for the rule-suggestion engine. All calls
+ * receive already-redacted summaries and are strictly advisory: Jev pre-ranks
+ * candidates, flags likely noisy rules, and gives a second opinion on queued
+ * proposals, but never blocks, approves, rejects or alters live rules.
+ */
+export interface JevRuleTriage {
+  /** Pre-score redacted gap candidates (rare tools, untrusted programs, login items, listeners). */
+  scoreGapCandidates?(
+    items: ReadonlyArray<{ key: string; line: string }>,
+  ): Promise<Readonly<Record<string, JevCandidateScore>> | undefined>;
+  /** Sample recent redacted matches of noisy alert/shadow rules (0 confirmed threats) for noise rate. */
+  scoreRuleNoise?(
+    samples: ReadonlyArray<{ key: string; ruleName: string; line: string }>,
+  ): Promise<
+    Readonly<Record<string, { benign: boolean; pBenign: number; confidence: number }>> | undefined
+  >;
+  /** Advisory second opinion on a queued proposal's scope. Never rejects or approves. */
+  reviewProposal?(proposal: {
+    kind: 'new_rule' | 'tuning' | 'retire';
+    ruleName: string;
+    description: string;
+    rationale: string;
+    hits: number;
+    topPrograms: string[];
+  }): Promise<ProposalJevReview | undefined>;
+}
+
+/** One redacted matched event of an alert/shadow rule, for Jev proactive noise analysis. */
+export interface RuleMatchSample {
+  ruleId: string;
+  ruleName: string;
+  line: string;
+}
 
 /**
  * How detection plugs into the AI layer (@vigil/ai). The agent gets two
@@ -23,6 +70,10 @@ export interface DetectionToolContext {
   history: EventHistory;
   /** Events the classifier flagged that no rule matched, for the review window. */
   flagged?: (from: number, to: number) => Iterable<FlaggedEvent>;
+  /** Optional recent matches of alert/shadow rules, for Jev proactive noise checks. */
+  ruleMatchSamples?: (from: number, to: number, ruleIds: readonly string[]) => RuleMatchSample[];
+  /** Optional Jev System One triage hooks (pre-ranking, noise scoring, proposal second opinion). */
+  jevTriage?: JevRuleTriage;
   now?: () => number;
 }
 
@@ -74,7 +125,7 @@ export function detectionReadTools(ctx: DetectionToolContext): ReadToolLike[] {
       const to = now();
       const from = to - sinceHours * 3_600_000;
       const flagged = ctx.flagged?.(from, to);
-      return summarizeTelemetry({
+      const summary = summarizeTelemetry({
         history: ctx.history,
         engine: ctx.engine,
         pipeline: ctx.pipeline,
@@ -82,6 +133,10 @@ export function detectionReadTools(ctx: DetectionToolContext): ReadToolLike[] {
         from,
         to,
       });
+      if (ctx.jevTriage) {
+        await enrichSummaryWithJev(summary, ctx, from, to);
+      }
+      return summary;
     },
   };
   const guide: ReadToolLike<Record<string, never>> = {
@@ -254,6 +309,36 @@ export async function runRuleReview(
     summary = res.value.summary;
     const sub = submitReview(res.value, ctx.pipeline, res.provider);
     submissions.push(sub);
+    // Advisory Jev second opinion on each queued proposal: enriches the review
+    // card and warns if a change looks overly broad. Never rejects or approves.
+    if (ctx.jevTriage?.reviewProposal) {
+      for (const item of sub.results) {
+        if (!item.result.ok || !item.result.proposalId) continue;
+        const prop = ctx.pipeline.get(item.result.proposalId);
+        if (!prop || prop.status !== 'awaiting_review') continue;
+        try {
+          const rev = await ctx.jevTriage.reviewProposal({
+            kind: prop.kind,
+            ruleName: prop.rule.name,
+            description: prop.rule.description,
+            rationale: prop.rationale,
+            hits: prop.replay?.hits ?? 0,
+            topPrograms: (prop.replay?.topPrograms ?? [])
+              .slice(0, 5)
+              .map((t) => redactPath(t.program)),
+          });
+          if (rev) {
+            const broadWarn =
+              rev.verdict === 'broad' && rev.probability >= 0.7 && rev.confidence >= 0.6
+                ? `Jev flagged this change as potentially broad (${Math.round(rev.probability * 100)}%) — verify it targets only the intended behavior.`
+                : undefined;
+            ctx.pipeline.attachJevReview(prop.id, rev, broadWarn);
+          }
+        } catch {
+          // Advisory only: never interrupt a review if Jev is unavailable.
+        }
+      }
+    }
     const failed = sub.results.filter(
       (r) => !r.result.ok && !r.result.final && r.result.errors.length > 0,
     );
@@ -273,4 +358,143 @@ export async function runRuleReview(
   };
   if (summary !== undefined) out.summary = summary;
   return out;
+}
+
+const MAX_GAP_CANDIDATES = 24;
+const MAX_NOISE_SAMPLES = 12;
+
+/**
+ * Use Jev (System One) to pre-rank gap candidates and measure proactive noise
+ * on eligible alert/shadow rules before the LLM reviews them. Fails open to the
+ * original summary whenever Jev is unavailable.
+ */
+async function enrichSummaryWithJev(
+  summary: TelemetrySummary,
+  ctx: DetectionToolContext,
+  from: number,
+  to: number,
+): Promise<void> {
+  const triage = ctx.jevTriage;
+  if (!triage) return;
+
+  if (triage.scoreGapCandidates) {
+    const items: Array<{
+      key: string;
+      line: string;
+      apply: (score: JevCandidateScore) => void;
+    }> = [];
+    for (const [i, r] of summary.rareToolCommands.slice(0, 10).entries()) {
+      items.push({
+        key: `t${i}`,
+        line: `rare tool ${r.program}: ${r.example} (seen ${r.count}x)`,
+        apply: (s) => {
+          r.jevRisk = s;
+        },
+      });
+    }
+    for (const [i, u] of summary.untrustedPrograms.slice(0, 8).entries()) {
+      items.push({
+        key: `u${i}`,
+        line: `untrusted program ${u.program} [${u.signing}]${u.fromInternet ? ' downloaded from internet' : ''} (${u.launches} launches)`,
+        apply: (s) => {
+          u.jevRisk = s;
+        },
+      });
+    }
+    for (const [i, l] of summary.newLoginItems.slice(0, 3).entries()) {
+      items.push({
+        key: `p${i}`,
+        line: `new startup item ${l.item} runs ${l.program}`,
+        apply: (s) => {
+          l.jevRisk = s;
+        },
+      });
+    }
+    for (const [i, n] of summary.listeners.slice(0, 3).entries()) {
+      items.push({
+        key: `l${i}`,
+        line: `network listener ${n.program} port ${n.port ?? '?'}`,
+        apply: (s) => {
+          n.jevRisk = s;
+        },
+      });
+    }
+    const batch = items.slice(0, MAX_GAP_CANDIDATES);
+    if (batch.length > 0) {
+      try {
+        const scores = await triage.scoreGapCandidates(
+          batch.map((b) => ({ key: b.key, line: b.line })),
+        );
+        if (scores) {
+          for (const b of batch) {
+            const s = scores[b.key];
+            if (s) b.apply(s);
+          }
+          const byRisk = (a: { jevRisk?: JevCandidateScore }, b: { jevRisk?: JevCandidateScore }) =>
+            (b.jevRisk?.pSuspicious ?? -1) - (a.jevRisk?.pSuspicious ?? -1);
+          summary.rareToolCommands.sort(byRisk);
+          summary.untrustedPrograms.sort(byRisk);
+          summary.newLoginItems.sort(byRisk);
+          summary.listeners.sort(byRisk);
+        }
+      } catch {
+        // Advisory only: keep unranked summary on failure.
+      }
+    }
+  }
+
+  if (triage.scoreRuleNoise && ctx.ruleMatchSamples) {
+    const eligibleRuleIds = summary.rules
+      .filter((r) => {
+        if (r.fired < 3 || r.confirmed > 0) return false;
+        const rule = ctx.engine.getRule(r.id);
+        if (!rule) return false;
+        return aiMayNotChange(rule, ctx.engine.modeOf(rule)) === undefined;
+      })
+      .sort((a, b) => b.fired - a.fired)
+      .slice(0, 4)
+      .map((r) => r.id);
+    if (eligibleRuleIds.length > 0) {
+      try {
+        const rawSamples = ctx
+          .ruleMatchSamples(from, to, eligibleRuleIds)
+          .slice(0, MAX_NOISE_SAMPLES);
+        if (rawSamples.length > 0) {
+          const keyed = rawSamples.map((s, i) => ({
+            key: `m${i}`,
+            ruleId: s.ruleId,
+            ruleName: s.ruleName,
+            line: redactCommandLine(s.line),
+          }));
+          const scored = await triage.scoreRuleNoise(
+            keyed.map(({ key, ruleName, line }) => ({ key, ruleName, line })),
+          );
+          if (scored) {
+            const agg = new Map<string, { sampled: number; benign: number; probSum: number }>();
+            for (const k of keyed) {
+              const ans = scored[k.key];
+              if (!ans) continue;
+              const cur = agg.get(k.ruleId) ?? { sampled: 0, benign: 0, probSum: 0 };
+              cur.sampled++;
+              if (ans.benign) cur.benign++;
+              cur.probSum += ans.pBenign;
+              agg.set(k.ruleId, cur);
+            }
+            for (const r of summary.rules) {
+              const a = agg.get(r.id);
+              if (a && a.sampled > 0) {
+                r.jevNoise = {
+                  sampled: a.sampled,
+                  ratedBenign: a.benign,
+                  avgBenignProb: Number((a.probSum / a.sampled).toFixed(3)),
+                };
+              }
+            }
+          }
+        }
+      } catch {
+        // Advisory only: ignore noise-scoring errors.
+      }
+    }
+  }
 }

@@ -46,7 +46,10 @@ export class RuleSuggestions {
 
   view(): RuleSuggestionsView {
     const all = this.detector.pipeline.list();
-    const pending = all.filter((p) => p.status === 'awaiting_review').map((p) => this.one(p));
+    const pending = all
+      .filter((p) => p.status === 'awaiting_review')
+      .map((p) => this.one(p))
+      .sort((a, b) => proposalRank(b) - proposalRank(a) || b.createdAt - a.createdAt);
     const recent = all
       .filter((p) => p.status !== 'awaiting_review')
       .slice(0, RECENT)
@@ -60,10 +63,20 @@ export class RuleSuggestions {
     const s = this.detector.reviewStatus();
     const review: RuleSuggestionsView['review'] = { available: this.available() };
     if (s) {
-      for (const k of ['lastRunAt', 'lastOkAt', 'lastError', 'lastSummary'] as const)
+      if (s.running) review.running = true;
+      for (const k of [
+        'lastRunAt',
+        'lastOkAt',
+        'lastError',
+        'lastSummary',
+        'lastQueued',
+        'lastRefused',
+      ] as const)
         if (s[k] !== undefined) (review as Record<string, unknown>)[k] = s[k];
       if (s.nextDueAt) review.nextDueAt = s.nextDueAt;
     }
+    const jevLeadsWeek = this.detector.jevLeadsCount(Date.now() - 7 * 24 * 60 * 60 * 1000);
+    if (jevLeadsWeek > 0) review.jevLeadsWeek = jevLeadsWeek;
     return { pending, recent, review };
   }
 
@@ -172,8 +185,20 @@ export class RuleSuggestions {
   }
 
   async reviewNow(): Promise<RuleSuggestionsView> {
-    await this.detector.reviewRules({ force: true });
-    return this.view();
+    const outcome = await this.detector.reviewRules({ force: true });
+    const view = this.view();
+    return {
+      ...view,
+      outcome: outcome.ran
+        ? {
+            ran: true,
+            ok: outcome.ok,
+            queued: outcome.queued,
+            refused: outcome.refused,
+            ...(outcome.error ? { error: outcome.error } : {}),
+          }
+        : { ran: false, reason: outcome.reason },
+    };
   }
 
   private one(p: Proposal): RuleSuggestionView {
@@ -193,6 +218,8 @@ export class RuleSuggestions {
     if (p.by) v.by = p.by;
     if (p.replay) v.replay = p.replay;
     if (p.impact) v.impact = p.impact;
+    if (p.jev) v.jev = p.jev;
+    if (p.jevReview) v.jevReview = p.jevReview;
     if (p.kind === 'new_rule') {
       v.condition = describeCondition(p.rule.condition);
       const editable = Object.fromEntries(
@@ -213,4 +240,26 @@ export class RuleSuggestions {
     if (p.kind === 'retire' && p.retireTo) v.retireTo = p.retireTo;
     return v;
   }
+}
+
+/** Order pending suggestions so highest-signal Jev-backed suggestions surface first. */
+function proposalRank(s: RuleSuggestionView): number {
+  let score = 0;
+  if (s.kind === 'new_rule' && s.jev && s.jev.flagged > 0) {
+    score +=
+      100 + Math.round((s.jev.avgSuspiciousProb ?? 0.5) * 50) + Math.min(20, s.jev.flagged * 4);
+  }
+  if (
+    (s.kind === 'tuning' || s.kind === 'retire') &&
+    s.jev &&
+    s.jev.ratedBenign > 0 &&
+    s.jev.suspicious === 0
+  ) {
+    score += 50 + Math.round((s.jev.avgBenignProb ?? 0.5) * 30);
+  }
+  if (s.jevReview?.verdict === 'targeted') score += 15;
+  if (s.jevReview?.verdict === 'broad') score -= 10;
+  const sev: Record<string, number> = { critical: 12, high: 8, medium: 4, low: 1 };
+  score += sev[s.severity] ?? 0;
+  return score;
 }

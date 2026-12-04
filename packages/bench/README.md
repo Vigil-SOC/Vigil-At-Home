@@ -63,6 +63,36 @@ ANTHROPIC_API_KEY=... VIGIL_BENCH_LABELLER=claude VIGIL_CLAUDE_MODEL=claude-haik
 ANTHROPIC_API_KEY=... VIGIL_BENCH_REVIEW=1 VIGIL_REVIEW_RUNS=3 [VIGIL_REVIEW_PROMPT=file] [VIGIL_REVIEW_MODEL=id] pnpm --filter @vigil/bench bench:review
 ```
 
+`src/four-arm.ts` compares four ways of reading the events the rules don't
+match: the rules alone, an LLM alone (Claude Haiku 4.5 or Sonnet 5.5), Jev
+alone, and Jev first with the LLM reading only the events where Jev's
+probability of suspicious is between 0.25 and 0.65. All models are reached
+through OpenRouter, and each model arm runs three times.
+
+```
+VIGIL_BENCH_FOUR_ARM=1 OPENROUTER_API_KEY=... pnpm --filter @vigil/bench bench:four-arm
+```
+
+The run of 2026-12-01 on the held-out split, with events as the sensors render
+them, gave these means of three trials. "Flagged" means labelled unusual or
+suspicious.
+
+| Arm          | Attacks flagged, of 22 | Look-alikes flagged, of 11 | Routine events called suspicious | Median time per batch | Cost per 1,000 events |
+| ------------ | ---------------------- | -------------------------- | -------------------------------- | --------------------- | --------------------- |
+| Rules        | 9                      | 4                          | 0%                               | n/a                   | $0                    |
+| Jev          | 17.7                   | 1                          | 21%                              | 233 ms                | $0.009                |
+| Haiku 4.5    | 18.7                   | 3.7                        | 18%                              | 1,047 ms              | $0.088                |
+| Sonnet 5.5   | 21                     | 6.7                        | 0%                               | 1,430 ms              | $0.225                |
+| Jev + Sonnet | 20.7                   | 2.7                        | 4%                               | n/a                   | $0.187                |
+
+The test is small and synthetic, so read it with care. Jev and Haiku are one
+scenario apart (exact McNemar p = 0.5), and Jev + Sonnet against Sonnet alone
+is p = 1.0. At the stricter suspicious label every arm flagged 0 or 1
+look-alike. With host names and context added to each event line, Jev called
+1% of routine events suspicious instead of 21%. The attack fixtures use
+documentation IP ranges, which a model may recognise, so recall on
+network-only scenarios may be flattered.
+
 Results land in `bench-results/`. The Benchmarks workflow also runs the full
 response path on a hosted Mac (`apps/desktop/e2e/flow.e2e.mjs`). Nothing here
 runs malware: every attack is data, and the end-to-end test uses copies of

@@ -120,6 +120,8 @@ export class VigilCore {
   helperOutdated = false;
   /** Why the AI can't work because of its switches (set by the app from AiBridge). */
   aiNotice: (() => string | undefined) | undefined;
+  /** Today's real Jev activity pulse (set by the app from AiBridge), for Home. */
+  jevPulse: ((since: number) => StatusView['jev']) | undefined;
   /** Emits `events` (count) at most once per FEED_BATCH_MS while events arrive. */
   readonly feed = new EventEmitter<{ events: [number] }>();
   /** Vigil's AI runs and plan limits, for the Usage page. */
@@ -709,6 +711,8 @@ export class VigilCore {
       .filter((j) => j.stuck)
       .map((j) => JOB_NAMES[j.name] ?? j.name);
     const aiOff = this.aiNotice?.();
+    const pendingSuggestions = this.detector?.pendingSuggestionsCount();
+    const jev = this.jevPulse?.(today);
     return {
       ...s,
       // Work that stopped is said plainly; it doesn't lower the level.
@@ -729,6 +733,8 @@ export class VigilCore {
       helperInstallable: this.helperInstallable,
       helperOutdated: this.helperOutdated,
       ...(aiOff ? { aiOff } : {}),
+      ...(pendingSuggestions !== undefined && pendingSuggestions > 0 ? { pendingSuggestions } : {}),
+      ...(jev ? { jev } : {}),
     };
   }
 

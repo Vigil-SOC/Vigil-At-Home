@@ -41,10 +41,12 @@ import {
   type CheckOptions,
   type FeedStatus,
   type FlaggedEvent,
+  type JevRuleTriage,
   type Proposal,
   type PsRow,
   type ReviewState,
   type RuleException,
+  type RuleMatchSample,
   type SqliteDetectionStores,
   type TrackerOptions,
 } from '@vigil/detection';
@@ -228,6 +230,7 @@ export class Detector {
     this.pipeline = new RulePipeline(this.engine, this.stores.history, this.stores.proposals, {
       now: this.now,
       repository: this.stores.rules,
+      labelOf: (eventId) => this.store.getEventLabel(eventId),
     });
     this.recount();
   }
@@ -237,7 +240,11 @@ export class Detector {
    * undefined when none is set up. The scheduler calls `reviewRules` often;
    * the reviewer decides when a run is due.
    */
-  attachReviewer(runner: () => AnalyzeRunner | undefined, isBusy?: () => boolean): void {
+  attachReviewer(
+    runner: () => AnalyzeRunner | undefined,
+    isBusy?: () => boolean,
+    jevTriage?: () => JevRuleTriage | undefined,
+  ): void {
     this.reviewer = new RuleReviewer(
       runner,
       {
@@ -245,6 +252,16 @@ export class Detector {
         pipeline: this.pipeline,
         history: this.stores.history,
         flagged: (from, to) => this.flagged(from, to),
+        ruleMatchSamples: (from, to, ruleIds) => this.ruleMatchSamples(from, to, ruleIds),
+        ...(jevTriage
+          ? {
+              jevTriage: {
+                scoreGapCandidates: async (items) => jevTriage()?.scoreGapCandidates?.(items),
+                scoreRuleNoise: async (samples) => jevTriage()?.scoreRuleNoise?.(samples),
+                reviewProposal: async (proposal) => jevTriage()?.reviewProposal?.(proposal),
+              },
+            }
+          : {}),
         now: this.now,
       },
       {
@@ -253,6 +270,7 @@ export class Detector {
       },
       {
         countEvents: (from, to) => this.countEvents(from, to),
+        hasUrgentJevLead: (since) => this.hasUrgentJevLead(since),
         ...(isBusy ? { isBusy } : {}),
         now: this.now,
       },
@@ -265,8 +283,42 @@ export class Detector {
     return out;
   }
 
-  reviewStatus(): (ReviewState & { nextDueAt: number }) | undefined {
+  reviewStatus(): (ReviewState & { nextDueAt: number; running: boolean }) | undefined {
     return this.reviewer?.status();
+  }
+
+  /** Number of pending rule suggestions awaiting the user's review (read-only). */
+  pendingSuggestionsCount(): number {
+    return this.stores.proposals.list().filter((p) => p.status === 'awaiting_review').length;
+  }
+
+  /** Number of unmatched events Jev flagged (unusual/suspicious) since `since`. */
+  jevLeadsCount(since: number): number {
+    const row = this.db
+      .prepare(
+        `SELECT COUNT(*) AS n FROM events
+         WHERE label IS NOT NULL AND ts >= ? AND matched = 0
+           AND json_extract(label, '$.by') = 'jev'
+           AND json_extract(label, '$.label') IN ('unusual', 'suspicious')`,
+      )
+      .get(since) as { n: number };
+    return Number(row.n);
+  }
+
+  /** True when Jev caught a high-confidence unmatched suspicious event since `since`. */
+  private hasUrgentJevLead(since: number): boolean {
+    const row = this.db
+      .prepare(
+        `SELECT 1 AS hit FROM events
+         WHERE label IS NOT NULL AND ts >= ? AND matched = 0
+           AND json_extract(label, '$.by') = 'jev'
+           AND json_extract(label, '$.label') = 'suspicious'
+           AND COALESCE(json_extract(label, '$.score'), 0) >= 0.7
+           AND COALESCE(json_extract(label, '$.confidence'), 0.7) >= 0.65
+         LIMIT 1`,
+      )
+      .get(since) as { hit: number } | undefined;
+    return row !== undefined;
   }
 
   /**
@@ -313,13 +365,73 @@ export class Detector {
       .iterate(from, to) as Iterable<EventBodyRow & { label: string }>;
     for (const r of rows) {
       const e = this.store.event(r);
-      const l = JSON.parse(r.label) as { label: 'unusual' | 'suspicious'; reason?: string };
+      const l = JSON.parse(r.label) as {
+        label: 'unusual' | 'suspicious';
+        by?: 'jev' | 'model';
+        tier?: 'jev' | 'cloud' | 'local';
+        score?: number;
+        confidence?: number;
+        probabilities?: { suspicious?: number };
+        reason?: string;
+      };
+      const by: FlaggedEvent['by'] =
+        l.tier ?? (l.by === 'jev' ? 'jev' : l.score === 0 ? 'local' : l.by);
       const f: FlaggedEvent = { kind: e.kind, subject: flaggedSubject(e), label: l.label };
+      if (by) f.by = by;
+      if (typeof l.score === 'number') f.score = l.score;
+      if (typeof l.probabilities?.suspicious === 'number')
+        f.pSuspicious = l.probabilities.suspicious;
+      if (typeof l.confidence === 'number') f.confidence = l.confidence;
       if (l.reason) f.reason = l.reason;
       const args = 'process' in e ? e.process?.args : undefined;
       if (args?.length) f.commandLine = args.join(' ');
       yield f;
     }
+  }
+
+  /**
+   * Recent matched events for eligible alert/shadow rules (bounded, deduplicated),
+   * used by Jev to detect noisy rules proactively before alert fatigue sets in.
+   */
+  private ruleMatchSamples(
+    from: number,
+    to: number,
+    ruleIds: readonly string[],
+  ): RuleMatchSample[] {
+    if (ruleIds.length === 0) return [];
+    const want = new Set(ruleIds);
+    const rows = this.db
+      .prepare(
+        `SELECT body, args, outcome FROM events
+         WHERE matched = 1 AND ts >= ? AND ts <= ?
+         ORDER BY ts DESC LIMIT 400`,
+      )
+      .all(from, to) as Array<EventBodyRow & { outcome: string | null }>;
+    const perRule = new Map<string, number>();
+    const seenLine = new Set<string>();
+    const samples: RuleMatchSample[] = [];
+    for (const r of rows) {
+      if (!r.outcome) continue;
+      const parsed = JSON.parse(r.outcome) as {
+        matches?: Array<{ ruleId: string; ruleName: string }>;
+      };
+      const match = parsed.matches?.find((m) => want.has(m.ruleId));
+      if (!match) continue;
+      const count = perRule.get(match.ruleId) ?? 0;
+      if (count >= 3) continue;
+      const e = this.store.event(r);
+      const proc = 'process' in e ? e.process : undefined;
+      const line = proc
+        ? `${e.kind} ${proc.path}${proc.signing ? ` [${proc.signing}]` : ''}${proc.args?.length ? ` args=${proc.args.slice(1, 5).join(' ')}` : ''}`
+        : `${e.kind} ${flaggedSubject(e)}`;
+      const dedupeKey = `${match.ruleId}|${line}`;
+      if (seenLine.has(dedupeKey)) continue;
+      seenLine.add(dedupeKey);
+      perRule.set(match.ruleId, count + 1);
+      samples.push({ ruleId: match.ruleId, ruleName: match.ruleName, line });
+      if (samples.length >= 12) break;
+    }
+    return samples;
   }
 
   /**

@@ -49,15 +49,15 @@ const MODES: { id: SetupMode; icon: ReactNode; title: string; body: string; cost
     id: 'cloud',
     icon: <Cloud size={20} />,
     title: 'Cloud AI',
-    body: 'Your ChatGPT plan or an API key explains alerts, and your Claude plan can too when you ask. Vigil sends redacted event summaries only.',
-    cost: `Lightest on your ${computer}. Uses a small share of your plan.`,
+    body: 'Jev screens unmatched events and ranks rule gaps in under half a second (with an OpenRouter or TypeSafe key), while your ChatGPT plan or cloud API explains alerts and drafts rule suggestions. Vigil sends redacted summaries only.',
+    cost: `Lightest on your ${computer}. Jev costs fractions of a cent; LLM runs use a small share of your plan or key.`,
   },
   {
     id: 'both',
     icon: <Layers size={20} />,
     title: 'Both',
-    body: 'Routine work runs on the local model; harder questions go to your cloud AI, and it falls back to local when the cloud is out of reach.',
-    cost: 'Up to 1.3 GB of disk, or none if you have a model, plus a small share of your plan.',
+    body: 'Jev screens unmatched events first when a key is saved, cloud AI explains alerts and drafts rule suggestions, and your local Ollama model takes over offline or whenever the cloud is out of reach.',
+    cost: 'Up to 1.3 GB of disk for the local fallback (or none if you have a model), plus cloud usage.',
   },
 ];
 
