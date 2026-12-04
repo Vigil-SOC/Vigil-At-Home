@@ -294,5 +294,6 @@ describe('four-arm comparison harness', () => {
         { positive: false, score: 0.5 },
       ]),
     ).toBe(0.5);
-  }, 30_000);
+    // Three corpus builds take about a minute on a hosted runner.
+  }, 180_000);
 });
